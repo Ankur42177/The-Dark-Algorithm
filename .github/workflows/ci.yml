@@ -1,0 +1,332 @@
+# =====================================================================
+# CI — build and test every pull request and every push to main.
+# Designed and developed by Ankur Kumar · © 2026 Ravenclaw_007 LLC
+# Decision record: Blog_007/docs/adr/0020-ci-cd-github-actions.md
+#
+#   changes        → which parts of the repo changed? (Java / web / Helm / observability)
+#   secrets        → gitleaks over the WHOLE git history (always runs)
+#   java           → matrix over the 4 services: unit tests (surefire) + Testcontainers ITs (failsafe)
+#   web            → npm ci, route types, tsc, next build (no backend needed)
+#   helm           → helm lint + helm template + kubeconform schema validation (CRDs included)
+#   observability  → promtool check config + rules, JSON lint of the Grafana dashboards
+#   ci-ok          → ONE summary check to mark as "required" in branch protection
+#
+# No secrets are used: pull requests from forks run exactly the same way.
+# Images are built by images.yml, which starts only AFTER this workflow succeeded on main (workflow_run).
+#
+# PINNING: every action is referenced by its full commit SHA (a tag can be moved to other code, a SHA cannot),
+# with the human version in a comment. Dependabot (.github/dependabot.yml) proposes the bumps.
+# persist-credentials: false on every checkout = the GITHUB_TOKEN is NOT left in .git/config for later steps.
+# =====================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same PR / branch cancels the run that is now out of date.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: the GITHUB_TOKEN can only READ the repository unless a job asks for more.
+permissions:
+  contents: read
+
+env:
+  CHART: Blog_007/infra/k8s/helm/pulse
+
+jobs:
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read   # paths-filter lists a PR's files through the API
+    outputs:
+      java: ${{ steps.filter.outputs.java }}
+      web: ${{ steps.filter.outputs.web }}
+      helm: ${{ steps.filter.outputs.helm }}
+      observability: ${{ steps.filter.outputs.observability }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A manual run checks everything, so there is nothing to compare (the jobs below test for workflow_dispatch).
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name != 'workflow_dispatch'
+        id: filter
+        with:
+          filters: |
+            java:
+              - 'Blog_007/pom.xml'
+              - 'Blog_007/mvnw'
+              - 'Blog_007/.mvn/**'
+              - 'Blog_007/libs/**'
+              - 'Blog_007/services/**'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'Blog_007/web/**'
+              - '.github/workflows/ci.yml'
+            helm:
+              - 'Blog_007/infra/k8s/**'
+              - '.github/workflows/ci.yml'
+            observability:
+              - 'Blog_007/infra/observability/**'
+              - '.github/workflows/ci.yml'
+
+  secrets:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # sha256 of gitleaks_8.30.1_linux_x64.tar.gz (from the release's checksums file). Pinned HERE, not read from the
+      # same download server at run time, so a swapped release asset fails the check.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0             # the whole history: a secret deleted in a later commit is still leaked
+          persist-credentials: false
+
+      # The gitleaks CLI (MIT licence) rather than gitleaks-action (commercial EULA, licence key for organisations).
+      - name: Install gitleaks (pinned version, checksum verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${file}"
+          echo "${GITLEAKS_SHA256}  ${file}" | sha256sum --check
+          tar -xzf "$file" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # --redact: never print the secret itself into the (public) log. Allow-list: .github/gitleaks.toml.
+      - name: Scan every commit
+        run: gitleaks git --config .github/gitleaks.toml --redact --no-banner --verbose --exit-code 1 .
+
+  java:
+    name: java (${{ matrix.service }})
+    needs: changes
+    if: needs.changes.outputs.java == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest   # Docker is pre-installed → Testcontainers works out of the box
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false       # one red service must not hide the results of the others
+      matrix:
+        service: [content-service, ingestion-service, api-gateway, assistant-service]
+    defaults:
+      run:
+        working-directory: Blog_007
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25 (Temurin) with a Maven dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: |
+            Blog_007/pom.xml
+            Blog_007/libs/*/pom.xml
+            Blog_007/services/*/pom.xml
+
+      - name: Cache the Maven distribution downloaded by ./mvnw
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('Blog_007/.mvn/wrapper/maven-wrapper.properties') }}
+
+      # -B batch mode (no colours/prompts), -ntp no download progress spam,
+      # -pl one service, -am "also make" what it depends on (libs/events, the parent POM).
+      # verify = compile → unit tests (surefire) → package → *IT.java with Testcontainers (failsafe).
+      - name: Build, unit tests and integration tests
+        run: ./mvnw -B -ntp -pl services/${{ matrix.service }} -am verify
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-${{ matrix.service }}
+          path: |
+            Blog_007/services/${{ matrix.service }}/target/surefire-reports/
+            Blog_007/services/${{ matrix.service }}/target/failsafe-reports/
+            Blog_007/libs/events/target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  web:
+    name: web (typecheck + build)
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: Blog_007/web
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      # Nothing listens on port 1: every server-side fetch fails fast and src/lib/api.ts returns empty
+      # data while NEXT_PHASE=phase-production-build, so pages pre-render empty (same as the Dockerfile).
+      PULSE_API_URL: http://127.0.0.1:1
+      NEXT_PUBLIC_API_URL: http://localhost:8080
+      SITE_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24 (same major as the web Dockerfile) with an npm cache
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Blog_007/web/package-lock.json
+
+      - name: Install exact locked dependencies
+        run: npm ci --no-audit --no-fund
+
+      # next-env.d.ts and .next/types are git-ignored; generate them so tsc sees the typed routes.
+      - name: Generate Next.js route types
+        run: npx next typegen
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Cache the Next.js build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Blog_007/web/.next/cache
+          key: nextjs-${{ hashFiles('Blog_007/web/package-lock.json') }}-${{ hashFiles('Blog_007/web/src/**') }}
+          restore-keys: |
+            nextjs-${{ hashFiles('Blog_007/web/package-lock.json') }}-
+
+      - name: Production build
+        run: npm run build
+
+      - name: Standalone server was produced
+        run: test -f .next/standalone/server.js
+
+  helm:
+    name: helm (lint + schema)
+    needs: changes
+    if: needs.changes.outputs.helm == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KUBE_VERSION: 1.33.0
+      KUBECONFORM_VERSION: v0.8.0
+      # sha256 of kubeconform-linux-amd64.tar.gz v0.8.0 (from the release's CHECKSUMS file), pinned here.
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+      # "Everything on": the optional Phase 7/8 workloads, Kafka, RabbitMQ, NetworkPolicies, a registry prefix,
+      # and the Phase 9 observability objects (PodMonitor CRD, scrape annotations, OTLP env vars).
+      FULL_SETS: >-
+        --set networkPolicy.enabled=true
+        --set infra.kafka.enabled=true
+        --set infra.rabbitmq.enabled=true
+        --set services.ingestion-scheduler.enabled=true
+        --set services.ingestion-worker.enabled=true
+        --set services.assistant-api.enabled=true
+        --set services.assistant-embedder.enabled=true
+        --set global.imageRegistry=ghcr.io/example
+        --set observability.podMonitor.enabled=true
+        --set observability.scrapeAnnotations=true
+        --set observability.otlpEndpoint=http://tempo.monitoring:4318/v1/traces
+        --set observability.traceSampling=0.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+
+      - name: helm lint (defaults, kind, everything on)
+        run: |
+          helm lint --strict "$CHART"
+          helm lint --strict "$CHART" -f "$CHART/values-kind.yaml"
+          helm lint --strict "$CHART" $FULL_SETS
+
+      - name: Install kubeconform (pinned version, checksum verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform-linux-amd64.tar.gz" | sha256sum --check
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # Render the manifests exactly as `helm install` would, then validate every object against the Kubernetes
+      # OpenAPI schemas + the community CRD catalog (KEDA ScaledObject/TriggerAuthentication, Prometheus Operator
+      # PodMonitor). No -ignore-missing-schemas: an object without a schema FAILS instead of being skipped.
+      - name: helm template | kubeconform
+        run: |
+          validate() {
+            helm template pulse "$CHART" --kube-version "$KUBE_VERSION" "$@" \
+              | kubeconform -strict -summary -kubernetes-version "$KUBE_VERSION" \
+                  -schema-location default \
+                  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+                  -
+          }
+          validate
+          validate -f "$CHART/values-kind.yaml"
+          validate $FULL_SETS
+
+      - name: A PodMonitor scrapeTimeout above its interval is refused
+        run: |
+          if helm template pulse "$CHART" $FULL_SETS --set observability.podMonitor.interval=5s >/dev/null 2>&1; then
+            echo "::error::the chart accepted scrapeTimeout 10s > interval 5s"; exit 1
+          fi
+
+  observability:
+    name: observability (promtool + dashboards)
+    needs: changes
+    if: needs.changes.outputs.observability == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Same Prometheus as docker-compose.yml, pinned by DIGEST (a tag can be re-pushed, a digest cannot).
+      PROM_IMAGE: prom/prometheus:v3.13.7@sha256:51c6c8c4b7866c76507995b1a16559e32ea8e96a75f77aba60d681ff40a973b9
+      OBS: Blog_007/infra/observability
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Mounted at the same path as in compose, so rule_files: /etc/prometheus/*.yml resolve.
+      - name: promtool check config + rules
+        run: |
+          promtool() { docker run --rm --entrypoint promtool -v "$PWD/$OBS/prometheus:/etc/prometheus:ro" "$PROM_IMAGE" "$@"; }
+          promtool check config /etc/prometheus/prometheus.yml
+          promtool check rules /etc/prometheus/recording.yml /etc/prometheus/alerts.yml
+
+      # jq (pre-installed) parses each file; then a few structural checks Grafana would otherwise only log.
+      - name: Grafana dashboards are valid JSON with unique panel ids
+        run: |
+          for f in "$OBS"/grafana/dashboards/*.json; do
+            jq -e '.uid and .title and (.panels | length > 0)' "$f" >/dev/null || { echo "::error file=$f::not a dashboard"; exit 1; }
+            dup=$(jq -r '[.panels[].id] | group_by(.) | map(select(length > 1) | .[0]) | .[]' "$f")
+            [ -z "$dup" ] || { echo "::error file=$f::duplicate panel ids: $dup"; exit 1; }
+            echo "ok: $f"
+          done
+
+  ci-ok:
+    name: ci-ok
+    needs: [changes, secrets, java, web, helm, observability]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job passed or was skipped on purpose
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) echo "::error::a CI job ended with '$r'"; exit 1 ;; esac
+          done

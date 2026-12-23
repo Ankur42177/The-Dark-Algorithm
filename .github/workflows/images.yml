@@ -1,0 +1,244 @@
+# =====================================================================
+# Images — build every container image, scan it with Trivy, push it to GHCR (main only, after CI is green).
+# Designed and developed by Ankur Kumar · © 2026 Ravenclaw_007 LLC
+# Decision record: Blog_007/docs/adr/0020-ci-cd-github-actions.md
+#
+#   pull_request              → build + scan, NOTHING is pushed; the job has NO write permission at all
+#   workflow_run (CI, main)   → CI finished on a push to main: if it SUCCEEDED, build + scan that exact commit
+#                               (head_sha), then push ghcr.io/<owner>/pulse-<name>:sha-<short> and :latest
+#   workflow_dispatch on main → same as above, for the commit the run was started on (re-publish by hand)
+#
+# Two jobs on purpose:
+#   image  (matrix ×5) builds, scans and — when publishing — saves the scanned image as a run artifact.
+#          It runs Maven, npm and Docker builds (lots of third-party code) with a READ-ONLY token.
+#   push   the ONLY job with packages: write. No checkout, no build: it loads the saved images and pushes
+#          them, so what reaches GHCR is byte-for-byte what Trivy scanned.
+# =====================================================================
+name: Images
+
+on:
+  pull_request:
+    paths:
+      - 'Blog_007/pom.xml'
+      - 'Blog_007/mvnw'
+      - 'Blog_007/.mvn/**'
+      - 'Blog_007/.dockerignore'
+      - 'Blog_007/libs/**'
+      - 'Blog_007/services/**'
+      - 'Blog_007/infra/docker/**'
+      - 'Blog_007/web/**'
+      - '.github/workflows/images.yml'
+  # Runs when the "CI" workflow (ci.yml, `name: CI`) completes. workflow_run has no paths filter, so every green
+  # push to main publishes images: each main commit gets its own immutable sha-<short> tag (what GitOps deploys).
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'main' }}
+  # PRs: drop out-of-date builds. main: let each publish finish so :latest always moves forward in order.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Publish = a green CI run for a PUSH to main of THIS repository (not a fork PR whose branch happens to be
+  # called "main"), or a manual run started on main.
+  PUBLISH: >-
+    ${{ (github.event_name == 'workflow_run'
+    && github.event.workflow_run.conclusion == 'success'
+    && github.event.workflow_run.event == 'push'
+    && github.event.workflow_run.head_repository.full_name == github.repository)
+    || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+  # The commit to build: for workflow_run the CI-tested commit, NOT github.sha (= the latest main at trigger time).
+  BUILD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  image:
+    name: image (${{ matrix.name }})
+    # A failed/cancelled CI run, or one for a pull request, publishes nothing: skip instead of building.
+    if: >-
+      github.event_name != 'workflow_run'
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read     # read-only: this job can't push anything anywhere
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: content-service,   kind: spring }
+          - { name: ingestion-service, kind: spring }
+          - { name: api-gateway,       kind: spring }
+          - { name: assistant-service, kind: spring }
+          - { name: web,               kind: node }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+
+      # ---- Spring services: the Dockerfile copies a PRE-BUILT jar, so build it first ----
+      - name: Set up JDK 25 (Temurin)
+        if: matrix.kind == 'spring'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: |
+            Blog_007/pom.xml
+            Blog_007/libs/*/pom.xml
+            Blog_007/services/*/pom.xml
+
+      - name: Cache the Maven distribution downloaded by ./mvnw
+        if: matrix.kind == 'spring'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('Blog_007/.mvn/wrapper/maven-wrapper.properties') }}
+
+      # Tests already ran in ci.yml (and passed: that is what triggered this run on main); only the jar is needed.
+      - name: Build the jar
+        if: matrix.kind == 'spring'
+        working-directory: Blog_007
+        run: ./mvnw -B -ntp -pl services/${{ matrix.name }} -am package -DskipTests
+
+      # ---- Where to build from, and with which build arguments ----
+      - name: Build parameters
+        id: params
+        env:
+          NAME: ${{ matrix.name }}
+          KIND: ${{ matrix.kind }}
+          PUBLIC_API_URL: ${{ vars.PULSE_PUBLIC_API_URL || 'http://localhost:30080' }}
+        run: |
+          # GHCR image names must be lower case; the account name "Ankur42177" is not.
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "registry=ghcr.io/$owner" >> "$GITHUB_OUTPUT"
+          if [ "$KIND" = spring ]; then
+            jar=$(cd Blog_007 && ls services/$NAME/target/$NAME-*.jar | grep -v -- '-plain' | head -1)
+            test -n "$jar" || { echo "::error::no jar built for $NAME"; exit 1; }
+            echo "context=Blog_007" >> "$GITHUB_OUTPUT"
+            echo "file=Blog_007/infra/docker/spring-service.Dockerfile" >> "$GITHUB_OUTPUT"
+            { echo 'build-args<<EOF'; echo "SERVICE=$NAME"; echo "JAR_FILE=$jar"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
+          else
+            echo "context=Blog_007/web" >> "$GITHUB_OUTPUT"
+            echo "file=Blog_007/web/Dockerfile" >> "$GITHUB_OUTPUT"
+            # NEXT_PUBLIC_* is baked into the browser bundle at build time (repo variable PULSE_PUBLIC_API_URL).
+            { echo 'build-args<<EOF'; echo "NEXT_PUBLIC_API_URL=$PUBLIC_API_URL"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
+          fi
+
+      # context: git = tags and OCI labels come from the CHECKED-OUT commit (BUILD_SHA), not from the event.
+      - name: Image tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          context: git
+          images: ${{ steps.params.outputs.registry }}/pulse-${{ matrix.name }}
+          tags: |
+            type=sha
+            type=raw,value=latest,enable=${{ env.PUBLISH == 'true' }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Build once into the local Docker daemon (load: true) so Trivy can scan it before anything is pushed.
+      # Layer cache lives in the GitHub Actions cache, one scope per image.
+      # provenance/SBOM attestations stay off: they only survive a registry push from buildx itself, and here the
+      # push happens in a separate job from the scanned tarball (ADR 0020 → follow-ups: cosign + attestations).
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.params.outputs.context }}
+          file: ${{ steps.params.outputs.file }}
+          build-args: ${{ steps.params.outputs.build-args }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=pulse-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=pulse-${{ matrix.name }}
+
+      # Pinned to a full commit SHA, not a tag: on 2026-03-19 an attacker force-pushed 76 of trivy-action's 77 version
+      # tags to credential-stealing code (GHSA-69fq-xp46-6x23 / CVE-2026-33634); workflows pinned by SHA were safe.
+      # The Trivy binary version is pinned too (the action would otherwise pick its own default).
+      # Fails the job on any CRITICAL vulnerability that has a fix available.
+      - name: Scan with Trivy (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.70.0
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+
+      # Hand the SCANNED image to the push job (docker save = every tag of this image, all layers).
+      - name: Save the scanned image
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.params.outputs.registry }}/pulse-${{ matrix.name }}
+          NAME: ${{ matrix.name }}
+        run: docker save $(docker image ls --format '{{.Repository}}:{{.Tag}}' "$IMAGE") | gzip -1 > "$RUNNER_TEMP/$NAME.tar.gz"
+
+      - name: Upload the scanned image
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 1
+          compression-level: 0     # already gzipped
+          if-no-files-found: error
+
+  push:
+    name: push to GHCR
+    needs: image
+    # All five images built and passed the scan → publish them together (no half-updated :latest set).
+    # Same condition as env.PUBLISH (the env context is not available in a job-level `if`).
+    if: >-
+      needs.image.result == 'success'
+      && ((github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write    # push to ghcr.io — the ONLY job in any workflow that gets it
+    steps:
+      - name: Defence in depth — stop unless this run publishes
+        if: env.PUBLISH != 'true'
+        run: |
+          echo "::error::push job started for a run that must not publish"
+          exit 1
+
+      - name: Download the scanned images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load and push every image (all tags)
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          for f in "$RUNNER_TEMP"/images/*.tar.gz; do
+            name=$(basename "$f" .tar.gz)
+            docker load -i "$f"
+            docker push --all-tags "ghcr.io/$owner/pulse-$name"
+          done

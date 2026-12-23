@@ -1,0 +1,27 @@
+# =====================================================================
+# gitleaks configuration for the "secret scan" job in .github/workflows/ci.yml.
+# Designed and developed by Ankur Kumar · © 2026 Ravenclaw_007 LLC
+#
+# useDefault = true keeps gitleaks' full built-in rule set (AWS/GitHub/Slack/private keys/generic API keys ...).
+# The allow-list below is deliberately TINY: each entry is one known, non-secret value with a reason.
+# Never allow-list a whole folder. If a real secret was committed: rotate it first, then remove it from history.
+# =====================================================================
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fixed 32-byte HMAC key used only by NewsletterTokensTest (a unit-test fixture, not a credential)"
+regexes = ['''0123456789abcdef0123456789abcdef''']
+
+[[allowlists]]
+description = "Placeholders in .env.example (real values live in the git-ignored .env)"
+condition = "AND"   # the path AND the value must match (default OR would ignore the whole file)
+paths = ['''^Blog_007/\.env\.example$''']
+regexes = ['''change-me-[a-z-]+''']
+
+[[allowlists]]
+description = "Article URL slug '...bodo-glimt-...' in the Harvey eval snapshot looks like a GitLab 'glimt-' token"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^Blog_007/services/assistant-service/src/test/resources/evals/content-snapshot\.json$''']
+regexes = ['''https://spielverlagerung\.com/\S*glimt-''']

@@ -1,5 +1,7 @@
 # Pulse — code repository (Blog_007)
 
+[![CI](https://github.com/Ankur42177/The-Dark-Algorithm/actions/workflows/ci.yml/badge.svg)](https://github.com/Ankur42177/The-Dark-Algorithm/actions/workflows/ci.yml)
+
 A microservices blog platform (Tech · Football · AI) with an AI assistant, built with Spring Boot,
 Kafka, RabbitMQ, Redis, PostgreSQL and Next.js.
 
@@ -25,6 +27,7 @@ Kafka, RabbitMQ, Redis, PostgreSQL and Next.js.
 11. [Stop, restart, reset](#11-stop-restart-reset)
 12. [Troubleshooting](#12-troubleshooting)
 13. [Project status and layout](#13-project-status-and-layout)
+14. [CI/CD](#14-cicd)
 
 ---
 
@@ -340,9 +343,9 @@ Stop the Compose stack first if Docker is short on memory.
 | 6 | Kafka: transactional outbox, idempotent consumers, DLT, search API | ✅ |
 | 7 | ingestion-service + RabbitMQ: retries, DLQ, SSRF/XXE-safe crawling | in progress |
 | 8 | assistant-service: RAG, tool calling, SSE streaming, golden-set evals | in progress |
-| 9 | Observability: metrics, logs, traces | planned |
+| 9 | Observability: Prometheus metrics + SLO/burn-rate alerts, Tempo traces, Grafana dashboards (`infra/observability/`) | ✅ |
 | 10 | Kubernetes: Docker images, Helm, HPA, KEDA | in progress |
-| 11 | CI/CD and deployment | planned |
+| 11 | CI/CD: GitHub Actions (tests, Helm, secret scan, CodeQL), Trivy-scanned images on GHCR · deployment (GitOps) is a follow-up | ✅ |
 
 Modules marked "in progress" appear in `main` as soon as their tests pass.
 
@@ -366,6 +369,35 @@ Blog_007/
 ├── load-tests/k6/                load tests
 └── scripts/                      key/password helpers, data loaders, k8s scripts
 ```
+
+---
+
+## 14. CI/CD
+
+GitHub Actions runs from the repository root (`../.github/workflows/`, one level above `Blog_007/`).
+Design and trade-offs: [docs/adr/0020-ci-cd-github-actions.md](docs/adr/0020-ci-cd-github-actions.md).
+
+| Workflow | When | What it checks or produces |
+|---|---|---|
+| `ci.yml` | every pull request, every push to `main` | **secrets**: gitleaks over the whole git history · **java** matrix (content, ingestion, gateway, assistant): `./mvnw -B -ntp -pl services/<svc> -am verify` = unit tests + Testcontainers integration tests · **web**: `npm ci`, `next typegen`, `tsc --noEmit`, `next build` · **helm**: `helm lint --strict`, `helm template` (defaults, kind, everything on incl. the PodMonitor) + kubeconform with CRD schemas · **observability**: `promtool check config/rules`, dashboard JSON lint · **ci-ok**: one summary status |
+| `images.yml` | pull requests touching code; after **CI succeeded** on `main` (`workflow_run`) | builds every image of the CI-tested commit, scans it with **Trivy** (fails on fixable CRITICAL CVEs). PRs stop there (read-only token). On `main` a separate `push` job — the only one with `packages: write` — pushes the scanned images as `ghcr.io/ankur42177/pulse-<name>:sha-<short>` and `:latest` |
+| `codeql.yml` | pull requests, `main`, weekly | CodeQL (Java, TypeScript, workflows) and dependency review of new dependencies |
+| `dependabot.yml` | weekly | grouped PRs bumping actions (SHA pins), Maven, npm, Dockerfile and compose images |
+
+Only changed parts run (a web-only PR skips the Java matrix). No secrets are needed for pull requests.
+Every action is pinned to a full commit SHA (`uses: owner/action@<sha> # vX.Y.Z`) and every checkout uses
+`persist-credentials: false`. The same checks locally:
+
+```bash
+./mvnw -B -ntp -pl services/content-service -am verify               # one service, like the CI matrix
+cd web && npm ci && npx next typegen && npx tsc --noEmit && npm run build
+helm lint --strict infra/k8s/helm/pulse && helm template pulse infra/k8s/helm/pulse | kubeconform -strict -summary \
+  -schema-location default -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
+docker run --rm --entrypoint promtool -v "$PWD/infra/observability/prometheus:/etc/prometheus:ro" prom/prometheus:v3.13.7 \
+  check rules /etc/prometheus/recording.yml /etc/prometheus/alerts.yml
+```
+
+Pull a published image: `docker pull ghcr.io/ankur42177/pulse-content-service:latest`.
 
 ---
 

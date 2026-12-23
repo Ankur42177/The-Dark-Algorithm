@@ -21,7 +21,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.3</version>
+        <version>4.2.0</version>
         <relativePath/>
     </parent>
 
@@ -71,9 +71,9 @@
         <java.version>25</java.version>
 
         <!-- Versions of libraries that Spring Boot does NOT manage for us. -->
-        <springdoc.version>3.1.1</springdoc.version>          <!-- built against Boot 4.1 -->
+        <springdoc.version>3.3.0</springdoc.version>          <!-- built against Boot 4.1 -->
         <spring-cloud.version>2025.1.5</spring-cloud.version> <!-- used from Phase 5 -->
-        <spring-ai.version>2.0.3</spring-ai.version>          <!-- used from Phase 8 -->
+        <spring-ai.version>2.1.0</spring-ai.version>          <!-- used from Phase 8 -->
         <flexmark.version>0.64.8</flexmark.version>            <!-- Markdown -> HTML (Phase 4) -->
         <owasp-sanitizer.version>20261110.1</owasp-sanitizer.version> <!-- HTML sanitizer (Phase 4) -->
     </properties>

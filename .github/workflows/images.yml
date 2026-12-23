@@ -119,6 +119,7 @@ jobs:
           # GHCR image names must be lower case; the account name "Ankur42177" is not.
           owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           echo "registry=ghcr.io/$owner" >> "$GITHUB_OUTPUT"
+          echo "sha_short=${BUILD_SHA:0:7}" >> "$GITHUB_OUTPUT"   # BUILD_SHA = the CI-tested commit (job env)
           if [ "$KIND" = spring ]; then
             jar=$(cd Blog_007 && ls services/$NAME/target/$NAME-*.jar | grep -v -- '-plain' | head -1)
             test -n "$jar" || { echo "::error::no jar built for $NAME"; exit 1; }
@@ -132,16 +133,20 @@ jobs:
             { echo 'build-args<<EOF'; echo "NEXT_PUBLIC_API_URL=$PUBLIC_API_URL"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
           fi
 
-      # context: git = tags and OCI labels come from the CHECKED-OUT commit (BUILD_SHA), not from the event.
+      # Tags and the revision label come from BUILD_SHA (the CI-tested commit), passed explicitly.
+      # Not `context: git`: checkout of a SHA is a detached HEAD and metadata-action then fails with
+      # "Cannot infer ref from detached HEAD" (first run on 2026-12-23). The default workflow context would use
+      # github.sha, which for workflow_run is the default-branch head and may differ from the tested commit.
       - name: Image tags and OCI labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          context: git
           images: ${{ steps.params.outputs.registry }}/pulse-${{ matrix.name }}
           tags: |
-            type=sha
+            type=raw,value=sha-${{ steps.params.outputs.sha_short }}
             type=raw,value=latest,enable=${{ env.PUBLISH == 'true' }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.BUILD_SHA }}
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 

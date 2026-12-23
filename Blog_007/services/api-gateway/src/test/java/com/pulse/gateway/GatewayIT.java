@@ -190,6 +190,59 @@ class GatewayIT {
         assertThat(OrphanSpanSampler.isOrphanNoise(noParent, io.opentelemetry.api.trace.SpanKind.SERVER)).isFalse();
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    io.micrometer.core.instrument.MeterRegistry meters;
+
+    /**
+     * Prometheus scrapes the MANAGEMENT port (a separate Netty server with its own security filter chain) every 15 s:
+     * those scrapes and probes must record NO observation — no http/security span, no spring.security.* timer tick —
+     * while a real request keeps its full trace, security spans included.
+     */
+    @Test
+    void managementPortScrapesAndProbesAreNeitherTracedNorTimed() throws Exception {
+        String warmUp = serverTraceOf(send("GET", "/api/v1/posts", Map.of(), null).statusCode());
+        assertThat(warmUp).isNotBlank();               // its server span (the outermost) has ended: its timers have ticked
+        int mark = SPANS.size();
+        long securityBefore = securityObservations();
+
+        for (int i = 0; i < 3; i++) {
+            for (String path : List.of("/actuator/prometheus", "/actuator/health")) {
+                assertThat(http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + path)).build(),
+                        HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+            }
+        }
+
+        assertThat(securityObservations()).as("spring.security.* observations for management requests").isEqualTo(securityBefore);
+
+        // a real request as a barrier: once its server span has ended, whatever the scrapes produced has ended too
+        String requestTrace = serverTraceOf(send("GET", "/api/v1/posts", Map.of(), null).statusCode());
+        List<io.opentelemetry.sdk.trace.data.SpanData> all = List.copyOf(SPANS);       // a snapshot: SPANS keeps growing
+        List<io.opentelemetry.sdk.trace.data.SpanData> fresh = all.subList(mark, all.size());
+        assertThat(fresh).as("the real request keeps its security child spans")
+                .anyMatch(s -> s.getTraceId().equals(requestTrace) && s.getName().startsWith("security "));
+        assertThat(fresh.stream().filter(s -> !s.getTraceId().equals(requestTrace)).toList())
+                .as("nothing recorded for the management requests")
+                .noneMatch(s -> s.getKind() == io.opentelemetry.api.trace.SpanKind.SERVER)
+                .noneMatch(s -> s.getName().startsWith("security ") || s.getName().startsWith("authorize ")
+                        || s.getName().startsWith("secured ") || s.getName().contains("actuator"));
+    }
+
+    /** Waits for the SERVER span of the request the stub just received and returns its trace id. */
+    private String serverTraceOf(int status) {
+        assertThat(status).isEqualTo(200);
+        String traceId = RECEIVED.get("/api/v1/posts").get("Traceparent").getFirst().split("-")[1];
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(SPANS).anyMatch(s -> s.getTraceId().equals(traceId) && s.getKind() == io.opentelemetry.api.trace.SpanKind.SERVER));
+        return traceId;
+    }
+
+    /** Sum of all Spring Security observation timers (filter chain before/after, authorizations, secured requests). */
+    private long securityObservations() {
+        return meters.getMeters().stream()
+                .filter(m -> m.getId().getName().startsWith("spring.security.") && m instanceof io.micrometer.core.instrument.Timer)
+                .mapToLong(m -> ((io.micrometer.core.instrument.Timer) m).count()).sum();
+    }
+
     /** Test only: an in-memory "Tempo" — Boot adds every SpanProcessor bean to the OpenTelemetry SDK. */
     static final List<io.opentelemetry.sdk.trace.data.SpanData> SPANS = new java.util.concurrent.CopyOnWriteArrayList<>();
 

@@ -3,6 +3,8 @@ package com.pulse.ingestion;
 import com.pulse.events.EventTypes;
 import com.pulse.ingestion.queue.FetchFeedMessage;
 import com.pulse.ingestion.queue.JobPublisher;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -103,5 +105,39 @@ class TracePropagationIT extends IngestionTestBase {
         String scrape = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
                 URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(), HttpResponse.BodyHandlers.ofString()).body();
         assertThat(scrape).containsPattern("pulse_ingestion_jobs_total\\{application=\"ingestion-service\",result=\"ok\"}");
+    }
+
+    @Autowired MeterRegistry meters;
+
+    /**
+     * Prometheus scrapes the MANAGEMENT port (its own server and security filter chain) every 15 s: those requests must
+     * record NO Spring Security observation (each one would otherwise be a "security filterchain before/after" ROOT
+     * trace in Tempo). A request on the app port is observed as usual — the control that proves the timers work.
+     */
+    @Test
+    void managementPortRequestsRecordNoSecurityObservations() throws Exception {
+        HttpClient http = HttpClient.newHttpClient();
+        long before = securityObservations();
+        for (int i = 0; i < 3; i++) {
+            for (String path : List.of("/actuator/prometheus", "/actuator/health")) {
+                assertThat(http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + path)).build(),
+                        HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
+            }
+        }
+        assertThat(securityObservations()).as("spring.security.* observations for management requests").isEqualTo(before);
+
+        assertThat(http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/admin/sources")).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(securityObservations()).isGreaterThan(before));
+    }
+
+    @Value("${local.server.port}") int port;
+
+    /** Sum of all Spring Security observation timers (filter chain before/after, authorizations, secured requests). */
+    private long securityObservations() {
+        return meters.getMeters().stream()
+                .filter(m -> m.getId().getName().startsWith("spring.security.") && m instanceof Timer)
+                .mapToLong(m -> ((Timer) m).count()).sum();
     }
 }

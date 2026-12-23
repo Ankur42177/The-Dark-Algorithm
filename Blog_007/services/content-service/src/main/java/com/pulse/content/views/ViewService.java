@@ -140,7 +140,10 @@ public class ViewService {
      * Hourly time decay: multiply every score by 0.9 so recent views matter more than old ones.
      * ZUNIONSTORE with a single source key and a WEIGHT is Redis's way to "multiply all scores".
      * A tiny DISTRIBUTED LOCK (SET NX EX) makes sure only one replica decays per hour — otherwise
-     * 3 replicas would decay 3 times. (Phase 7 replaces this hand-made lock with ShedLock.)
+     * 3 replicas would decay 3 times. The lock simply expires after 55 min (no unlock), so the next hourly run on
+     * any replica can take it again. (Still this hand-made lock, not ShedLock: one Redis command is enough here.
+     * A library like ShedLock would add a lock table/record, "locked by" info and a minimum hold time — worth it
+     * once several jobs need cluster-wide locks.)
      */
     @Scheduled(cron = "${pulse.trending.decay-cron:0 0 * * * *}")
     public boolean decayTrending() {

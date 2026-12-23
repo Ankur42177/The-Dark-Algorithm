@@ -1,10 +1,14 @@
 package com.pulse.content.mail;
 
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.observation.contextpropagation.ObservationThreadLocalAccessor;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -31,6 +35,37 @@ class MailDispatcherTest {
 
         assertThat(tookMs).isLessThan(50);                          // the caller never waits for SMTP
         assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();  // ... but the email still goes out
+        dispatcher.shutdown();
+    }
+
+    /**
+     * Phase 9 review (d): the email is sent on a "mail-N" thread, but must stay in the REQUEST's trace (same
+     * observation → same trace id in the SMTP log lines and a child span in Tempo). ContextExecutorService carries it.
+     */
+    @Test
+    void theSendRunsInsideTheCallersObservationOnTheMailThread() throws Exception {
+        ObservationRegistry registry = ObservationRegistry.create();
+        registry.observationConfig().observationHandler(context -> true);         // any handler = "observations are on"
+        ObservationThreadLocalAccessor.getInstance().setObservationRegistry(registry);
+        AtomicReference<Observation> seenOnMailThread = new AtomicReference<>();
+        AtomicReference<String> mailThread = new AtomicReference<>();
+        CountDownLatch delivered = new CountDownLatch(1);
+        MailDispatcher dispatcher = new MailDispatcher(email -> {
+            seenOnMailThread.set(registry.getCurrentObservation());
+            mailThread.set(Thread.currentThread().getName());
+            delivered.countDown();
+        }, true);
+
+        Observation request = Observation.start("test.request", registry);
+        try (Observation.Scope ignored = request.openScope()) {
+            dispatcher.dispatch(MAIL, "confirm");
+        } finally {
+            request.stop();
+        }
+
+        assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(mailThread.get()).startsWith("mail-");
+        assertThat(seenOnMailThread.get()).isSameAs(request);
         dispatcher.shutdown();
     }
 

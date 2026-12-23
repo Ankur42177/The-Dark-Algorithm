@@ -45,6 +45,12 @@ spring:
         pull-model-strategy: never    # pull models yourself (ollama pull …): no surprise multi-GB downloads at startup
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    # Phase 9: the embedder continues the producer's trace (traceparent Kafka header) → "Publish" click → vectors
+    # is ONE trace in Tempo. The DLT producer (error handler) gets spans too.
+    listener:
+      observation-enabled: true
+    template:
+      observation-enabled: true
     consumer:
       auto-offset-reset: earliest     # a brand-new consumer group starts from the beginning of the topic
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
@@ -65,12 +71,41 @@ server:
     include-stacktrace: never
 
 management:
+  # ---------------- Phase 9: observability (ADR 0019 · Learning_project → phase-09-observability) ----------------
+  # METRICS are PULLED: Prometheus scrapes /actuator/prometheus on the management port every 15 s.
+  metrics:
+    tags:
+      application: ${spring.application.name}   # every metric gets application="<service>" → filter dashboards by service
+    distribution:
+      # Histogram BUCKETS for request latency: Prometheus can then compute ANY percentile (p50/p95/p99) across ALL
+      # replicas with histogram_quantile(). Precomputed per-pod percentiles can't be averaged/combined correctly.
+      percentiles-histogram:
+        http.server.requests: true
+      # Extra bucket edges exactly at our targets (PLAN §4.3: p95 < 150 ms) → "% of requests under 150 ms" is exact.
+      slo:
+        http.server.requests: 50ms,150ms,500ms,1s
+  otlp:
+    metrics:
+      export:
+        enabled: false             # the OTel starter would ALSO push metrics over OTLP every minute: we pull instead
+  # TRACES: every request gets a trace id (sampling 1.0 = keep all: fine for a blog, lower it at scale).
+  # Spans are EXPORTED to Tempo only when the OTLP endpoint is set (planned: "./start-pulse.sh --obs" will do it):
+  #   env var:    MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT=http://localhost:4318/v1/traces
+  #   or in .env: management.opentelemetry.tracing.export.otlp.endpoint=http://localhost:4318/v1/traces
+  # Without it, trace/span ids still appear in every log line and travel in HTTP/Kafka/AMQP headers.
+  tracing:
+    sampling:
+      probability: ${PULSE_TRACE_SAMPLING:1.0}
   server:
     port: 9083
+    # Phase 9 security review: LOOPBACK only by default — nothing outside this machine can read the metrics.
+    # Docker Desktop's Prometheus still reaches it via host.docker.internal (forwarded to the Mac's 127.0.0.1 —
+    # verified). Kubernetes probes / Prometheus come from other hosts → Helm sets MANAGEMENT_ADDRESS=0.0.0.0.
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,prometheus   # least privilege; the "dev" profile adds info + metrics
   endpoint:
     health:
       probes:
@@ -102,5 +137,22 @@ springdoc:
     path: /swagger-ui.html
 
 logging:
+  # Phase 9: "[service,traceId,spanId]" in every log line → copy a trace id from a log into Grafana → Tempo.
+  pattern:
+    correlation: "[${spring.application.name:},%X{traceId:-},%X{spanId:-}] "
+  include-application-name: false   # the correlation block above already names the service
   level:
     com.pulse: INFO
+
+---
+# "dev" profile: the extra, read-only actuator endpoints used in the lessons (/actuator/metrics/<name>, /actuator/info).
+# Setting an active profile REPLACES the default roles, so name them too: --spring.profiles.active=api,embedder,dev
+spring:
+  config:
+    activate:
+      on-profile: dev
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus

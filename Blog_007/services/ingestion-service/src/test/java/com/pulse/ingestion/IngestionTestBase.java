@@ -70,6 +70,7 @@ public abstract class IngestionTestBase {
     static void wiring(DynamicPropertyRegistry r) {
         r.add("spring.rabbitmq.listener.simple.concurrency", () -> "2");
         r.add("pulse.auth.jwks-uri", () -> "http://localhost:" + WEB.port() + JWKS_PATH);
+        r.add("pulse.ingestion.dlq-policy.management-url", RABBIT::getHttpUrl);   // the container's mapped :15672
     }
 
     /** Call after {@code WEB.resetAll()}: (re)publish the public key so tokens can be verified. */

@@ -6,7 +6,7 @@ apiVersion: v2                 # Helm 3+ chart format
 name: pulse
 description: Pulse platform — Spring Boot microservices, Next.js web and local infrastructure for Kubernetes
 type: application              # (vs "library": a chart of reusable templates only)
-version: 0.1.0                 # version of the CHART (bump on every template/values change)
+version: 0.2.0                 # version of the CHART (bump on every template/values change)
 appVersion: "0.1.0"            # version of the APPLICATION it deploys (shown in `helm list`)
 kubeVersion: ">=1.30.0-0"      # refuse to install on clusters that are too old
 home: https://github.com/Ankur42177/The-Dark-Algorithm

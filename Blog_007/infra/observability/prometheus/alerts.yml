@@ -1,0 +1,253 @@
+# =====================================================================
+# Alert rules (Phase 9, ADR 0019). See them at http://localhost:9090/alerts.
+#
+# Anatomy of a rule:
+#   expr   PromQL that returns a series per "thing that is wrong" (empty result = all good)
+#   for    the condition must hold this long before the alert FIRES (pending → firing); filters blips
+#   labels severity: page (wake someone up) | ticket (fix during working hours)
+#   annotations  human text; {{ $labels.x }} / {{ $value }} are filled in by Prometheus
+#
+# Metric names: "pulse_*" are ours (grep the service code for the dotted name, e.g. pulse.outbox.backlog).
+# Every metric and tag used here was checked against a real scrape of the running services and the RabbitMQ
+# plugin (2026-12-23). Spring's messaging timers (spring_kafka_* / spring_rabbit_*) carry error="none"|<exception>
+# and messaging_* tags (observation API), NOT result/name.
+#
+# Counters: the Pulse counters that alerts use are PRE-REGISTERED at 0 when the service starts, so increase()
+# sees the very first event too (0 → 1). A counter that only appears on its first increment would hide that
+# first event (no "before" sample), which is why pre-registering matters.
+# =====================================================================
+groups:
+
+  # ------------------------------------------------------------------ availability
+  - name: pulse-availability
+    rules:
+      - alert: PulseServiceDown
+        expr: up{job="pulse-services"} == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.application }} is down (scrape of {{ $labels.instance }} fails)"
+          description: "Prometheus could not scrape /actuator/prometheus for 1 minute: the process is stopped, hung or the management port changed."
+
+      - alert: PulseHigh5xxRatio
+        # More than 5 % of requests answered 5xx over 5 minutes, ignoring near-idle services (< 1 request / 50 s):
+        # 1 failure out of 3 requests is 33 % but says nothing.
+        expr: |
+          pulse:http_error_ratio:rate5m > 0.05
+          and pulse:http_requests:rate5m > 0.02
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.application }}: {{ $value | humanizePercentage }} of requests fail with 5xx"
+          description: "Open Grafana → Pulse overview, filter the service, look at 'Errors by route', then click an exemplar to the trace."
+
+      - alert: PulseHighLatencyP95
+        # p95 above 500 ms for 10 minutes (SSE chat, actuator and the gateway excluded in the recording rule; the
+        # gateway has its own per-route rule below, PulseGatewayUpstreamSlow).
+        expr: pulse:http_latency_seconds:p95_5m > 0.5 and pulse:http_requests:rate5m > 0.02
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.application }} p95 latency is {{ $value | humanizeDuration }}"
+          description: "Check 'p95 by route' on the overview dashboard, then Hikari pending connections and GC pauses."
+
+      - alert: PulseGatewayUpstreamSlow
+        # The gateway tags routed requests uri="UNKNOWN", so its latency is watched per ROUTE from its client metric.
+        # Average (no buckets for client calls), route "assistant" (SSE stream) excluded in the recording rule.
+        expr: |
+          pulse:gateway_upstream_latency_seconds:avg5m > 0.5
+          and pulse:gateway_upstream_requests:rate5m > 0.02
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "api-gateway route {{ $labels.spring_cloud_gateway_route_id }}: upstream answers take {{ $value | humanizeDuration }} on average"
+          description: "The service behind this route is slow (compare with its own p95) or the network/connection pool in between is."
+
+  # ------------------------------------------------------------------ SLO burn rate (Google SRE workbook, multi-window)
+  # SLO: 99.5 % of requests succeed (non-5xx) over 30 days → error budget 0.5 %.
+  # Burn rate 14.4 = the whole 30-day budget gone in ~2 days → page. 6 = gone in 5 days → ticket.
+  # Two windows each: the LONG one proves it's serious, the SHORT one proves it's still happening (fast reset).
+  - name: pulse-slo
+    rules:
+      - alert: PulseErrorBudgetFastBurn
+        expr: |
+          pulse:http_error_ratio:rate1h > (14.4 * 0.005)
+          and pulse:http_error_ratio:rate5m > (14.4 * 0.005)
+          and pulse:http_requests:rate5m > 0.02
+        for: 2m
+        labels: { severity: page, slo: availability }
+        annotations:
+          summary: "{{ $labels.application }} burns its 30-day error budget 14x too fast"
+      - alert: PulseErrorBudgetSlowBurn
+        expr: |
+          pulse:http_error_ratio:rate6h > (6 * 0.005)
+          and pulse:http_error_ratio:rate30m > (6 * 0.005)
+          and pulse:http_requests:rate5m > 0.02
+        for: 15m
+        labels: { severity: ticket, slo: availability }
+        annotations:
+          summary: "{{ $labels.application }} burns its 30-day error budget 6x too fast"
+      - alert: PulseLatencySloFastBurn
+        # Latency SLO (PLAN §16.6): 99 % of requests < 150 ms → budget 1 % slow requests.
+        # Per backend service; the gateway is excluded (see recording.yml header).
+        expr: |
+          pulse:http_slow_ratio:rate1h > (14.4 * 0.01)
+          and pulse:http_slow_ratio:rate5m > (14.4 * 0.01)
+          and pulse:http_requests:rate5m > 0.02
+        for: 2m
+        labels: { severity: ticket, slo: latency }
+        annotations:
+          summary: "{{ $labels.application }}: {{ $value | humanizePercentage }} of requests slower than 150 ms"
+
+  # ------------------------------------------------------------------ JVM and database pool (USE: saturation)
+  - name: pulse-runtime
+    rules:
+      - alert: PulseJvmHeapHigh
+        expr: pulse:jvm_heap_used:ratio > 0.9
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.application }} ({{ $labels.instance }}) heap {{ $value | humanizePercentage }} full"
+          description: "Sustained >90 % heap = GC thrash soon, then OutOfMemoryError. Compare with GC pause time; raise -Xmx or find the leak."
+
+      - alert: PulseHikariPendingConnections
+        # Threads WAITING for a database connection = the pool (default 10) is the bottleneck.
+        expr: max by (application, instance, pool) (hikaricp_connections_pending) > 0
+        for: 3m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.application }}: {{ $value }} threads waiting for a DB connection (pool {{ $labels.pool }})"
+          description: "Slow queries or a too-small pool. Check hikaricp_connections_active vs max and the slowest routes."
+
+  # ------------------------------------------------------------------ transactional outbox (content-service)
+  - name: pulse-outbox
+    rules:
+      - alert: PulseOutboxBacklog
+        # The relay runs every 250 ms, so a healthy oldest age is < 1 s. 60 s = Kafka down or the relay stuck.
+        # max(): with several replicas every replica reports the SAME table.
+        expr: max(pulse_outbox_oldest_age_seconds) > 60
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "Outbox not draining: oldest unpublished event is {{ $value | humanizeDuration }} old"
+          description: "Readers keep seeing stale cache and Harvey misses new posts. Check Kafka and pulse_outbox_relay_failures_total."
+      - alert: PulseOutboxBacklogGrowing
+        expr: |
+          max(pulse_outbox_backlog) > 20
+          and deriv(max(pulse_outbox_backlog)[10m:1m]) > 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Outbox backlog {{ $value }} rows and still growing"
+      - alert: PulseOutboxRelayFailing
+        expr: sum(increase(pulse_outbox_relay_failures_total[5m])) > 0
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Outbox relay failed {{ $value }} times in 5 minutes (Kafka unreachable?)"
+
+  # ------------------------------------------------------------------ Kafka consumers
+  - name: pulse-kafka
+    rules:
+      - alert: PulseKafkaDeadLetters
+        # Any record sent to a .DLT = an event the site or Harvey skipped. Inspect it in Kafka UI (localhost:8085).
+        expr: sum by (application, topic) (increase(pulse_kafka_dead_letters_total[10m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.application }} dead-lettered {{ $value }} record(s) from {{ $labels.topic }}"
+      - alert: PulseKafkaConsumerLag
+        # kafka_consumer_fetch_manager_records_lag_max: Kafka CLIENT metric (per client_id, topic, partition), bound by
+        # Spring Boot's Kafka metrics auto-configuration. It is NaN while a consumer is idle (max() skips NaN).
+        # The client exports every topic twice (topic="content.post.events" AND "content_post_events"):
+        # topic=~".+[.].+" keeps the real (dotted) names only.
+        expr: max by (application, topic) (kafka_consumer_fetch_manager_records_lag_max{topic=~".+[.].+"}) > 100
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.application }} is {{ $value }} records behind on {{ $labels.topic }}"
+          description: "Consumer slower than producers. In Kubernetes KEDA scales assistant-embedder on this lag (ADR 0018)."
+
+  # ------------------------------------------------------------------ RabbitMQ feed fetching (ingestion-service)
+  - name: pulse-rabbitmq
+    rules:
+      - alert: PulseFeedJobsDeadLettered
+        expr: sum(increase(pulse_ingestion_jobs_total{result=~"dlq|poison"}[15m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} feed-fetch job(s) went to the DLQ / were dropped as poison in 15 min"
+      - alert: PulseFeedDlqGrowing
+        # rabbitmq_detailed_queue_messages: broker metric (rabbitmq_prometheus plugin, family queue_coarse_metrics, job rabbitmq).
+        expr: |
+          max by (queue) (rabbitmq_detailed_queue_messages{queue="feed.fetch.dlq"}) > 0
+          and delta(max by (queue) (rabbitmq_detailed_queue_messages{queue="feed.fetch.dlq"})[30m:1m]) > 0
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "feed.fetch.dlq holds {{ $value }} messages and is growing"
+      - alert: PulseRabbitRetryStorm
+        # More than 30 % of job outcomes are retries/requeues for 10 min (and not just a single flaky feed).
+        expr: |
+          sum(rate(pulse_ingestion_jobs_total{result=~"retry|requeued"}[5m]))
+            / sum(rate(pulse_ingestion_jobs_total[5m])) > 0.3
+          and sum(rate(pulse_ingestion_jobs_total{result=~"retry|requeued"}[5m])) > 0.05
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Retry storm: {{ $value | humanizePercentage }} of feed jobs are being retried"
+          description: "Usually one upstream (a news site) is down or the DB/RabbitMQ is failing. See 'Pulse pipelines' → RabbitMQ."
+      - alert: PulseFeedDlqPolicyMissing
+        # Gauge kept up to date by ingestion-service (applied at startup, re-checked every 10 min): 1 = the RabbitMQ
+        # dead-letter POLICY for feed.fetch.q is the queue's EFFECTIVE policy, 0 = it is not (management API unreachable,
+        # user lacks the "policymaker" tag, another policy wins). Disabled on purpose → no gauge at all → no alert.
+        # Without it, jobs over the quorum queue's delivery limit are DROPPED instead of landing in feed.fetch.dlq.
+        # max(): one instance that applied it is enough (the policy lives in the broker, not in the pod).
+        expr: max by (application) (pulse_ingestion_dlq_policy_applied) == 0
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "RabbitMQ dead-letter policy for feed.fetch.q is NOT applied: poisoned/over-limit jobs would be lost"
+          description: "Check the ingestion-service WARN log ('dead-letter policy'), the management URL, and `rabbitmqctl set_user_tags pulse policymaker`. It retries by itself (30 s … 5 min)."
+
+  # ------------------------------------------------------------------ Harvey (assistant-service)
+  - name: pulse-harvey
+    rules:
+      - alert: PulseHarveyFallbackRateHigh
+        # mode="search" = the LLM path failed or was skipped and Harvey answered from plain search results.
+        expr: |
+          sum(rate(pulse_harvey_answers_total{mode="search"}[15m]))
+            / sum(rate(pulse_harvey_answers_total[15m])) > 0.25
+          and sum(rate(pulse_harvey_answers_total[15m])) > 0.005
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of Harvey answers fall back to search mode"
+          description: "Look at the 'reason' label (circuit_open, timeout, unreachable): is Ollama running?"
+      - alert: PulseHarveyCircuitOpen
+        expr: sum(increase(pulse_harvey_answers_total{reason="circuit_open"}[10m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "Harvey's LLM circuit breaker is open ({{ $value }} answers short-circuited in 10 min)"
+      - alert: PulseHarveyErrors
+        expr: sum(increase(pulse_harvey_errors_total[10m])) > 3
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} Harvey chats ended with an error in 10 min"
+      - alert: PulseHarveySlowFirstToken
+        # PLAN §4.3: time to first token < 1.5 s (p95). Bucket edge at 1.5 s exists (serviceLevelObjectives).
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(pulse_harvey_ttft_seconds_bucket{mode="llm"}[15m]))) > 1.5
+          and sum(rate(pulse_harvey_ttft_seconds_count{mode="llm"}[15m])) > 0.005
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Harvey p95 time-to-first-token is {{ $value | humanizeDuration }}"
+
+  # ------------------------------------------------------------------ mail (content-service)
+  - name: pulse-mail
+    rules:
+      - alert: PulseMailFailures
+        # pulse.mail.sent is a TIMER → its count is pulse_mail_sent_seconds_count.
+        expr: sum by (transport) (increase(pulse_mail_sent_seconds_count{result="failed"}[15m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} e-mail(s) failed to send via {{ $labels.transport }} in 15 min"

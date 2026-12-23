@@ -41,10 +41,12 @@ public class ChatController {
 
     private final AgentService agent;
     private final ExecutorService chatExecutor;
+    private final HarveyMetrics metrics;
 
-    public ChatController(AgentService agent, ExecutorService chatExecutor) {
+    public ChatController(AgentService agent, ExecutorService chatExecutor, HarveyMetrics metrics) {
         this.agent = agent;
         this.chatExecutor = chatExecutor;
+        this.metrics = metrics;
     }
 
     @PostMapping(value = "/api/v1/assistant/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -52,7 +54,7 @@ public class ChatController {
     public SseEmitter chat(@Valid @RequestBody ChatRequest req) {
         SseEmitter emitter = new SseEmitter(30_000L);            // > the 20 s answer budget
         String sessionId = req.sessionId() != null ? req.sessionId() : UUID.randomUUID().toString();
-        SseSink sink = new SseSink(emitter);
+        SseSink sink = new SseSink(emitter, metrics);
         // The browser pressed Stop / closed the tab → mark the sink closed so the agent stops generating (saves GPU).
         emitter.onCompletion(sink::close);
         emitter.onTimeout(sink::close);
@@ -74,10 +76,12 @@ public class ChatController {
     /** Adapts the agent's events to SSE. If the browser went away, sends fail quietly. */
     static final class SseSink implements ChatEvents.Sink {
         private final SseEmitter emitter;
+        private final HarveyMetrics metrics;
         private volatile boolean closed;
 
-        SseSink(SseEmitter emitter) {
+        SseSink(SseEmitter emitter, HarveyMetrics metrics) {
             this.emitter = emitter;
+            this.metrics = metrics;
         }
 
         void close() {
@@ -104,7 +108,8 @@ public class ChatController {
         @Override public void token(String text) { send("token", new ChatEvents.Token(text)); }
         @Override public void citation(Citation c) { send("citation", c); }
         @Override public void action(NavigateAction a) { send("action", a); }
-        @Override public void done(ChatEvents.Usage u) { send("done", new ChatEvents.Done(u)); }
-        @Override public void error(String message) { send("error", new ChatEvents.Error(message)); }
+        // Phase 9: the two terminal events are where Harvey's metrics are recorded (one place, every answer path).
+        @Override public void done(ChatEvents.Usage u) { metrics.answered(u); send("done", new ChatEvents.Done(u)); }
+        @Override public void error(String message) { metrics.failed(); send("error", new ChatEvents.Error(message)); }
     }
 }

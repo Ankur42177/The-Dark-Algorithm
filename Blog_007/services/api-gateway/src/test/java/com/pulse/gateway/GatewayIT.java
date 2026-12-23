@@ -44,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Testcontainers(disabledWithoutDocker = true)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@org.springframework.context.annotation.Import(GatewayIT.CaptureSpans.class)
 class GatewayIT {
 
     @ServiceConnection(name = "redis")
@@ -118,6 +119,112 @@ class GatewayIT {
         Map<String, List<String>> got = RECEIVED.get("/api/v1/posts");
         assertThat(got.get("X-request-id")).containsExactly("client-req-12345");
         assertThat(String.join(",", got.getOrDefault("X-forwarded-for", List.of()))).doesNotContain("6.6.6.6").isNotBlank();
+    }
+
+    // ------------------------------------------------------------------ Phase 9: tracing + metrics
+
+    @Value("${local.management.port}")
+    int managementPort;
+
+    /**
+     * SECURITY (Phase 9 review): the gateway is the edge, so a caller's trace headers are NOT trusted. Every external
+     * request starts a NEW trace: the service receives the gateway's own traceparent (a fresh trace id, sampled by
+     * OUR policy), and the caller's tracestate / baggage / B3 headers are not forwarded at all.
+     */
+    @Test
+    void everyExternalRequestStartsANewTraceAndCallerBaggageIsNotForwarded() throws Exception {
+        String callerTrace = "0af7651916cd43dd8448eb211c80319c";
+        send("GET", "/api/v1/posts", Map.of(
+                "traceparent", "00-" + callerTrace + "-b7ad6b7169203331-01",
+                "tracestate", "evil=1",
+                "baggage", "user.role=admin,tenant=evil",
+                "b3", callerTrace + "-b7ad6b7169203331-1",
+                "X-B3-TraceId", callerTrace), null);
+
+        Map<String, List<String>> got = RECEIVED.get("/api/v1/posts");
+        List<String> forwarded = got.get("Traceparent");                               // JDK server: "Traceparent"
+        assertThat(forwarded).hasSize(1);
+        assertThat(forwarded.getFirst()).matches("00-[0-9a-f]{32}-[0-9a-f]{16}-0[13]")
+                .doesNotContain(callerTrace).doesNotContain("b7ad6b7169203331");
+        assertThat(got.keySet().stream().map(k -> k.toLowerCase(java.util.Locale.ROOT)).toList())
+                .doesNotContain("tracestate", "baggage", "b3", "x-b3-traceid");
+        assertThat(String.join(",", got.values().stream().flatMap(List::stream).toList()))
+                .doesNotContain("tenant=evil").doesNotContain("evil=1");
+    }
+
+    /** Two requests without any trace header: two different traces (the gateway is where traces begin). */
+    @Test
+    void eachRequestGetsItsOwnTraceId() throws Exception {
+        send("GET", "/api/v1/posts", Map.of(), null);
+        String first = RECEIVED.get("/api/v1/posts").get("Traceparent").getFirst().split("-")[1];
+        send("GET", "/api/v1/posts", Map.of(), null);
+        String second = RECEIVED.get("/api/v1/posts").get("Traceparent").getFirst().split("-")[1];
+        assertThat(first).isNotEqualTo(second);
+    }
+
+    /**
+     * Phase 9 review (e): no ORPHAN ROOT spans (parentless Redis commands, security filters of actuator calls), while a
+     * real request's trace keeps its security and client spans as CHILDREN.
+     */
+    @Test
+    void realRequestsKeepTheirChildSpansButOrphanRootsAreNotRecorded() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + "/actuator/health")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+        }
+        send("GET", "/api/v1/posts", Map.of(), null);
+        String traceId = RECEIVED.get("/api/v1/posts").get("Traceparent").getFirst().split("-")[1];
+
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(SPANS).anyMatch(s -> s.getTraceId().equals(traceId) && s.getKind() == io.opentelemetry.api.trace.SpanKind.SERVER));
+        List<io.opentelemetry.sdk.trace.data.SpanData> request = SPANS.stream().filter(s -> s.getTraceId().equals(traceId)).toList();
+        assertThat(request).as("the gateway -> service hop").anyMatch(s -> s.getKind() == io.opentelemetry.api.trace.SpanKind.CLIENT);
+        assertThat(request).as("security filter spans inside the request").anyMatch(s -> s.getName().startsWith("security "));
+
+        List<io.opentelemetry.sdk.trace.data.SpanData> roots = SPANS.stream().filter(s -> !s.getParentSpanContext().isValid()).toList();
+        assertThat(roots).noneMatch(s -> s.getKind() == io.opentelemetry.api.trace.SpanKind.CLIENT);
+        assertThat(roots).noneMatch(s -> s.getName().startsWith("security ") || s.getName().startsWith("authorize "));
+
+        io.opentelemetry.context.Context noParent = io.opentelemetry.context.Context.root();
+        assertThat(OrphanSpanSampler.isOrphanNoise(noParent, io.opentelemetry.api.trace.SpanKind.CLIENT)).isTrue();
+        assertThat(OrphanSpanSampler.isOrphanNoise(noParent, io.opentelemetry.api.trace.SpanKind.SERVER)).isFalse();
+    }
+
+    /** Test only: an in-memory "Tempo" — Boot adds every SpanProcessor bean to the OpenTelemetry SDK. */
+    static final List<io.opentelemetry.sdk.trace.data.SpanData> SPANS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
+    static class CaptureSpans {
+        @org.springframework.context.annotation.Bean
+        io.opentelemetry.sdk.trace.SpanProcessor capturingSpanProcessor() {
+            return new io.opentelemetry.sdk.trace.SpanProcessor() {
+                @Override public void onStart(io.opentelemetry.context.Context c, io.opentelemetry.sdk.trace.ReadWriteSpan s) { }
+                @Override public boolean isStartRequired() { return false; }
+                @Override public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan s) { SPANS.add(s.toSpanData()); }
+                @Override public boolean isEndRequired() { return true; }
+            };
+        }
+    }
+
+    @Test
+    void clientSpanUriDropsTheQueryString() {
+        assertThat(ObservabilityConfig.withoutQuery(URI.create("http://content:8081/api/v1/search?q=my+secret+search&limit=5")))
+                .isEqualTo("http://content:8081/api/v1/search");
+        assertThat(ObservabilityConfig.withoutQuery(URI.create("http://content:8081/api/v1/posts"))).isEqualTo("http://content:8081/api/v1/posts");
+    }
+
+    @Test
+    void prometheusScrapeOnTheManagementPortHasRequestHistograms() throws Exception {
+        send("GET", "/api/v1/posts", Map.of(), null);
+
+        HttpResponse<String> scrape = http.send(HttpRequest.newBuilder(
+                URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(scrape.statusCode()).isEqualTo(200);
+        assertThat(scrape.body())
+                .containsPattern("http_server_requests_seconds_bucket\\{application=\"api-gateway\".*le=\"0.15\"")
+                .contains("http_client_requests_seconds");                                   // gateway → service hops
+        // and the public port does not serve it
+        assertThat(send("GET", "/actuator/prometheus", Map.of(), null).statusCode()).isIn(401, 403, 404);
     }
 
     @Test

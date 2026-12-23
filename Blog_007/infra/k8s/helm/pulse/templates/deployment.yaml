@@ -37,10 +37,26 @@ spec:
     metadata:
       labels:
         {{- include "pulse.labels" $ctx | nindent 8 }}
+        {{- if $svc.managementPort }}
+        # spring.application.name of this workload (two Deployments can run the same service in different roles).
+        # The PodMonitor copies it into the "application" label of `up`, matching what every metric already carries.
+        pulse/application: {{ $svc.applicationName | default $name }}
+        {{- end }}
       annotations:
         # Config changes don't restart pods by themselves. Hashing the config into an annotation does:
         # a different hash = a different pod template = a rolling update.
+        {{- $obsEnv := include "pulse.springEnv" (dict "svc" $svc "root" $) }}
+        {{- if $obsEnv }}
+        checksum/config: {{ print (toJson $svc.env) $obsEnv | sha256sum | trunc 16 }}
+        {{- else }}
         checksum/config: {{ toJson $svc.env | sha256sum | trunc 16 }}
+        {{- end }}
+        {{- /* Phase 9 (off by default): "please scrape me" annotations for annotation-based Prometheus setups. */}}
+        {{- if and ($.Values.observability | default dict).scrapeAnnotations $svc.managementPort }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $svc.managementPort | quote }}
+        prometheus.io/path: /actuator/prometheus
+        {{- end }}
     spec:
       serviceAccountName: {{ $.Values.serviceAccount.name }}
       automountServiceAccountToken: false

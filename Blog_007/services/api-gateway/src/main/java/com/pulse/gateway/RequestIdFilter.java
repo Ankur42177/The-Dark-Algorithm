@@ -23,6 +23,10 @@ import java.util.regex.Pattern;
  *
  * <p>Runs FIRST (highest precedence), before Spring Security, so even 401/429 responses carry the id.
  * It also strips spoofable X-Forwarded-* headers when the gateway is the edge.
+ *
+ * <p>Incoming TRACE headers (traceparent, tracestate, baggage, B3) are stripped too, but NOT here: the WebFlux server
+ * observation reads them before any WebFilter runs, so that happens one level earlier, in
+ * {@link ObservabilityConfig#startEveryExternalRequestANewTrace()}.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)

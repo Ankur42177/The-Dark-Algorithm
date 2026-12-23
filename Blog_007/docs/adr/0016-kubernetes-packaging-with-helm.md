@@ -23,6 +23,6 @@ non-root uid 10001, `MaxRAMPercentage=75`) and a 3-stage Next.js standalone Dock
 Render-time guards: `fail` if a service enables both HPA and KEDA; `required` for chart-managed secrets.
 
 ## Consequences
-- Good: 21 objects for kind / 48 with everything enabled from ~10 templates; enabling Phase 5–8 services is a flag.
+- Good: 27 objects for kind (incl. 1 helm-test Pod; was 21 before Phase 7–10 additions) / 48 with everything enabled from ~10 templates; enabling Phase 5–8 services is a flag.
 - Bad: Go templating whitespace errors; generic templates are harder to read than plain YAML (mitigated by `helm template` in reviews and the lessons).
 - Follow-up: publish images to a registry and the chart to an OCI registry in Phase 11; External Secrets in production.

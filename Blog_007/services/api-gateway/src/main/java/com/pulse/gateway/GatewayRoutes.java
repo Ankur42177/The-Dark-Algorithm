@@ -99,6 +99,11 @@ public class GatewayRoutes {
                 .setMethods(HttpMethod.GET)
                 .setStatuses(HttpStatus.BAD_GATEWAY, HttpStatus.SERVICE_UNAVAILABLE)
                 .setExceptions(IOException.class, TimeoutException.class)
-                .setBackoff(Duration.ofMillis(50), Duration.ofMillis(400), 2, true);
+                // 50 ms, then ×2 each time, never more than 400 ms. The 4th argument is NOT jitter: "basedOnPreviousValue"
+                // = true means "next wait = PREVIOUS wait × factor" (false: firstBackoff × factor^n — same numbers here).
+                .setBackoff(Duration.ofMillis(50), Duration.ofMillis(400), 2, true)
+                // JITTER (randomFactor 0.5): each wait is randomised ±50 %, so a burst of clients that failed together
+                // does not retry in lock-step and hit the recovering service at the same instant.
+                .setJitter(0.5);
     }
 }

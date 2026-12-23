@@ -73,6 +73,20 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Phase 9 observability.
+             micrometer-registry-prometheus: serves /actuator/prometheus (metrics in Prometheus' text format).
+             spring-boot-starter-opentelemetry: Micrometer Tracing bridged to OpenTelemetry + an OTLP exporter →
+             trace/span ids in every log line, W3C traceparent propagation over HTTP and Kafka,
+             and spans exported to Tempo when MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT is set
+             (planned: start-pulse.sh with its obs option will set it; XML comments cannot contain a double dash). ADR 0019. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-opentelemetry</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>

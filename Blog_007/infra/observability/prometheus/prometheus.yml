@@ -1,0 +1,58 @@
+# =====================================================================
+# Prometheus — WHAT to scrape and HOW OFTEN (Phase 9, ADR 0019).
+# Prometheus PULLS: every 15 s it does GET <target>/actuator/prometheus and stores each line as a sample.
+# The Pulse services run on the Mac (not in Docker), so from inside the container they are
+# host.docker.internal:<management port>. Management ports are never routed by the gateway.
+# Designed and developed by Ankur Kumar · © 2026 Ravenclaw_007 LLC
+# =====================================================================
+global:
+  scrape_interval: 15s        # how often every target is scraped
+  scrape_timeout: 10s         # must be < scrape_interval
+  evaluation_interval: 15s    # how often alert + recording rules are evaluated
+  external_labels:
+    env: local                # added to everything that leaves Prometheus (remote write, federation)
+
+rule_files:
+  - /etc/prometheus/recording.yml   # precomputed series (pulse:...) used by alerts and dashboards
+  - /etc/prometheus/alerts.yml      # the alert rules (http://localhost:9090/alerts)
+
+# No Alertmanager in the local stack: firing alerts are visible on /alerts and in Grafana.
+# In Kubernetes, kube-prometheus-stack ships Alertmanager (Slack/e-mail routing).
+
+scrape_configs:
+
+  # ---- the four Spring Boot services (Micrometer → /actuator/prometheus) ----
+  - job_name: pulse-services
+    metrics_path: /actuator/prometheus
+    # Every metric already carries application="<service>" (management.metrics.tags.application).
+    # The target label below gives the SAME label to the synthetic "up" series (so the ServiceDown alert and
+    # dashboards can say WHICH service is down). honor_labels: the scraped value wins on a clash (they're equal).
+    honor_labels: true
+    static_configs:
+      - targets: ["host.docker.internal:9080"]
+        labels: { application: api-gateway }
+      - targets: ["host.docker.internal:9081"]
+        labels: { application: content-service }
+      - targets: ["host.docker.internal:9082"]
+        labels: { application: ingestion-service }
+      - targets: ["host.docker.internal:9083"]
+        labels: { application: assistant-service }
+
+  # ---- RabbitMQ broker: queue depth (the services only see what THEY publish/consume) ----
+  # rabbitmq_prometheus plugin, enabled by default in the official rabbitmq:4.x images, port 15692
+  # (container-to-container on the compose network; needs the `msg` profile running, otherwise this target is DOWN).
+  # /metrics/detailed + family=queue_coarse_metrics = per-queue ready/unacked/total message counts.
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics, queue_consumer_count]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # ---- the observability stack watching itself ----
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]

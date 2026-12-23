@@ -12,6 +12,7 @@ import com.pulse.content.newsletter.NewsletterDtos.SubscribeRequest;
 import com.pulse.content.newsletter.NewsletterRepository.Article;
 import com.pulse.content.newsletter.NewsletterRepository.Subscriber;
 import com.pulse.content.newsletter.NewsletterRepository.TokenOwner;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -53,16 +54,23 @@ public class NewsletterService {
     private final Mailer mailer;
     private final MailDispatcher dispatcher;
     private final Duration resendCooldown;
+    private final MeterRegistry metrics;
 
+    /**
+     * Phase 9 metrics (all tags from small fixed sets — never the email address!):
+     * {@code pulse.newsletter.subscriptions{result=pending|already|honeypot}}, {@code pulse.newsletter.confirmations},
+     * {@code pulse.newsletter.unsubscribes}, {@code pulse.newsletter.deliveries{kind=welcome|monthly, outcome=sent|skipped|failed}}.
+     */
     public NewsletterService(NewsletterRepository repo, NewsletterTokens tokens, NewsletterEmails emails, Mailer mailer,
                              MailDispatcher dispatcher,
-                             @Value("${pulse.newsletter.resend-cooldown:10m}") Duration resendCooldown) {
+                             @Value("${pulse.newsletter.resend-cooldown:10m}") Duration resendCooldown, MeterRegistry metrics) {
         this.repo = repo;
         this.tokens = tokens;
         this.emails = emails;
         this.mailer = mailer;
         this.dispatcher = dispatcher;
         this.resendCooldown = resendCooldown;
+        this.metrics = metrics;
     }
 
     // ------------------------------------------------------------------ public flows
@@ -71,6 +79,7 @@ public class NewsletterService {
     public void subscribe(SubscribeRequest req) {
         if (req.website() != null && !req.website().isBlank()) {
             log.debug("Newsletter honeypot filled: ignoring request");
+            metrics.counter("pulse.newsletter.subscriptions", "result", "honeypot").increment();
             return;                                                     // bot: pretend all is well, do nothing
         }
         String email = InputRules.normalizeEmail(req.email());
@@ -78,8 +87,10 @@ public class NewsletterService {
         Optional<UUID> needsMail = repo.upsertPending(email, InputRules.blankToNull(req.name()),
                 NewsletterTokens.sha256Hex(token), CONFIRM_TTL, resendCooldown);
         if (needsMail.isEmpty()) {
+            metrics.counter("pulse.newsletter.subscriptions", "result", "already").increment();
             return;                                                     // ACTIVE already, or a confirm mail just went out
         }
+        metrics.counter("pulse.newsletter.subscriptions", "result", "pending").increment();
         // Sent AFTER the row is committed, OUTSIDE any transaction and ASYNCHRONOUSLY: the request returns as fast
         // for a new address as for an active one (no timing side channel), and a slow SMTP server can't hold request
         // threads. If sending fails the user just submits again (after the cooldown).
@@ -97,12 +108,18 @@ public class NewsletterService {
             return;                                                     // already ACTIVE: double click, nothing to do
         }
         String unsubscribeHash = NewsletterTokens.sha256Hex(tokens.unsubscribeToken(owner.id()));
-        repo.activate(owner.id(), unsubscribeHash).ifPresent(s -> deliver(s, currentPeriod(), true));
+        repo.activate(owner.id(), unsubscribeHash).ifPresent(s -> {
+            metrics.counter("pulse.newsletter.confirmations").increment();
+            deliver(s, currentPeriod(), true);
+        });
     }
 
     /** Idempotent: unsubscribing twice is still 200. Unknown token → 404. */
     public void unsubscribe(String token) {
-        repo.unsubscribe(NewsletterTokens.sha256Hex(token)).orElseThrow(NewsletterService::invalidLink);
+        boolean changed = repo.unsubscribe(NewsletterTokens.sha256Hex(token)).orElseThrow(NewsletterService::invalidLink);
+        if (changed) {
+            metrics.counter("pulse.newsletter.unsubscribes").increment();   // a repeat click is not a second unsubscribe
+        }
     }
 
     // ------------------------------------------------------------------ the monthly job
@@ -157,6 +174,17 @@ public class NewsletterService {
      * When SMTP cleanly REJECTS the send (an exception, no crash), we release the claim so a later run can retry.
      */
     Outcome deliver(Subscriber s, String period, boolean welcome) {
+        Outcome outcome = Outcome.FAILED;                               // stays FAILED if deliverOnce throws
+        try {
+            outcome = deliverOnce(s, period, welcome);
+            return outcome;
+        } finally {
+            metrics.counter("pulse.newsletter.deliveries", "kind", welcome ? "welcome" : "monthly",
+                    "outcome", outcome.name().toLowerCase(java.util.Locale.ROOT)).increment();
+        }
+    }
+
+    private Outcome deliverOnce(Subscriber s, String period, boolean welcome) {
         Optional<Article> article = repo.pickArticle(s.id());
         boolean claimed = article.isPresent() && repo.claim(s.id(), period, article.get().id());
         String unsubscribeUrl = emails.unsubscribeUrl(tokens.unsubscribeToken(s.id()));

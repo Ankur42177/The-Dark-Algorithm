@@ -4,12 +4,17 @@ import com.pulse.content.IntegrationTestBase;
 import com.pulse.content.admin.AdminDtos.PostRequest;
 import com.pulse.content.admin.AdminPostService;
 import com.pulse.content.cache.CacheKeys;
+import com.pulse.content.observability.CapturedSpans;
 import com.pulse.content.post.PostService;
 import com.pulse.content.post.Section;
 import com.pulse.events.EventEnvelope;
 import com.pulse.events.EventTypes;
 import com.pulse.events.PostEventData;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.sdk.trace.data.SpanData;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -18,6 +23,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
@@ -50,6 +56,8 @@ class EventsIT extends IntegrationTestBase {
     @Autowired TransactionTemplate tx;
     @Autowired JsonMapper json;
     @Autowired MeterRegistry metrics;
+    @Autowired Tracer tracer;
+    @Autowired CapturedSpans spans;
 
     @Test
     void outboxRowIsWrittenInTheSameTransactionAsTheChange() {
@@ -92,6 +100,66 @@ class EventsIT extends IntegrationTestBase {
         await().atMost(Duration.ofSeconds(10)).until(() -> !Boolean.TRUE.equals(redis.hasKey(CacheKeys.post("outbox-demo-post"))));
     }
 
+    /**
+     * Phase 9: the outbox must not cut the trace in two. The "Publish" click's trace id is stored with the outbox row,
+     * and the relay (another thread, 100 ms later) sends the Kafka event INSIDE that trace: the record's W3C
+     * traceparent header carries the same trace id, so consumers (cache sync, Harvey's embedder) continue it.
+     */
+    @Test
+    void publishCarriesTheCallersTraceThroughTheOutboxIntoTheKafkaHeader() {
+        var created = admin.create(new PostRequest("Traced outbox post", null, "s", "body", Section.TECH, List.of("tracing"), null, null));
+        double publishedBefore = counter("pulse.posts.events", EventTypes.POST_PUBLISHED);
+        try (KafkaConsumer<String, String> c = consumer("trace-reader-" + UUID.randomUUID())) {
+            c.subscribe(List.of(EventTypes.TOPIC_POST_EVENTS));
+            Span click = tracer.nextSpan().name("test publish click").start();          // stands in for the HTTP request
+            String traceId = click.context().traceId();
+            try (Tracer.SpanInScope ignored = tracer.withSpan(click)) {
+                admin.publish(created.id());
+            } finally {
+                click.end();
+            }
+            assertThat(jdbc.sql("SELECT trace_parent FROM outbox WHERE aggregate_id = :id AND event_type = :t")
+                    .param("id", created.id()).param("t", EventTypes.POST_PUBLISHED).query(String.class).single())
+                    .startsWith("00-" + traceId + "-");
+
+            ConsumerRecord<String, String> rec = pollUntil(c, r -> created.id().toString().equals(r.key()) && r.value().contains(EventTypes.POST_PUBLISHED));
+            Header traceparent = rec.headers().lastHeader("traceparent");
+            assertThat(traceparent).as("traceparent Kafka header").isNotNull();
+            assertThat(new String(traceparent.value(), java.nio.charset.StandardCharsets.UTF_8))
+                    .matches("00-" + traceId + "-[0-9a-f]{16}-0[13]");
+        }
+        // Phase 9 business metric, counted after the publish transaction committed
+        assertThat(counter("pulse.posts.events", EventTypes.POST_PUBLISHED)).isEqualTo(publishedBefore + 1);
+    }
+
+    /**
+     * Phase 9: the header alone is not enough — the CONSUMER must CONTINUE the producer's trace. A record arrives with
+     * a traceparent (trace T, producer span P); the cache-sync consumer's span must be in trace T, as a direct CHILD
+     * of P. That is what makes "Publish → Kafka → cache sync (→ Harvey's embedder)" ONE trace in Tempo.
+     */
+    @Test
+    void kafkaConsumersContinueTheProducersTrace() throws Exception {
+        String traceId = UUID.randomUUID().toString().replace("-", "");                       // 32 hex chars
+        String producerSpanId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        UUID eventId = UUID.randomUUID();
+        String event = json.writeValueAsString(new EventEnvelope<>(eventId, EventTypes.POST_UPDATED, "test", Instant.now(), 1,
+                new PostEventData(UUID.randomUUID(), "traced-consumer-post", "TECH", "t", null, List.of(), "PUBLISHED", Instant.now())));
+        try (KafkaProducer<String, String> p = producer()) {
+            ProducerRecord<String, String> rec = new ProducerRecord<>(EventTypes.TOPIC_POST_EVENTS, "traced-key", event);
+            rec.headers().add("traceparent", ("00-" + traceId + "-" + producerSpanId + "-01").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            p.send(rec).get();
+        }
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            List<SpanData> consumers = spans.all().stream()
+                    .filter(s -> s.getTraceId().equals(traceId) && s.getKind() == SpanKind.CONSUMER).toList();
+            assertThat(consumers).as("consumer spans in the producer's trace").isNotEmpty();
+            assertThat(consumers).allSatisfy(s -> assertThat(s.getParentSpanId()).isEqualTo(producerSpanId));
+        });
+        await().atMost(Duration.ofSeconds(10)).until(() ->
+                count("SELECT count(*) FROM processed_events WHERE event_id = '" + eventId + "'") == 1);
+    }
+
     @Test
     void duplicateDeliveryIsHarmless() throws Exception {
         UUID eventId = UUID.randomUUID();
@@ -112,6 +180,8 @@ class EventsIT extends IntegrationTestBase {
              KafkaProducer<String, String> p = producer()) {
             dlt.subscribe(List.of(EventTypes.TOPIC_POST_EVENTS + EventTypes.DLT_SUFFIX));
             dlt.poll(Duration.ofMillis(500));
+            double deadBefore = metrics.find("pulse.kafka.dead.letters").tag("topic", EventTypes.TOPIC_POST_EVENTS)
+                    .counters().stream().mapToDouble(c -> c.count()).sum();
             p.send(new ProducerRecord<>(EventTypes.TOPIC_POST_EVENTS, "same-key", "this is not JSON {")).get();
             UUID goodId = UUID.randomUUID();
             p.send(new ProducerRecord<>(EventTypes.TOPIC_POST_EVENTS, "same-key", json.writeValueAsString(new EventEnvelope<>(goodId,
@@ -120,6 +190,11 @@ class EventsIT extends IntegrationTestBase {
 
             ConsumerRecord<String, String> dead = pollUntil(dlt, r -> r.value().startsWith("this is not JSON"));
             assertThat(new String(dead.headers().lastHeader("kafka_dlt-exception-fqcn").value())).contains("Exception");
+            // the recoverer got the CONSUMER too (ConsumerAwareRecordRecoverer): the DLT says which group gave up
+            assertThat(dead.headers().lastHeader("kafka_dlt-original-consumer-group")).as("original group header").isNotNull();
+            // Phase 9: the dead letter is counted (alert "PulseKafkaDeadLetters").
+            await().atMost(Duration.ofSeconds(10)).until(() -> metrics.find("pulse.kafka.dead.letters")
+                    .tag("topic", EventTypes.TOPIC_POST_EVENTS).counters().stream().mapToDouble(c -> c.count()).sum() >= deadBefore + 1);
             // the good message behind it on the SAME partition was still processed
             await().atMost(Duration.ofSeconds(10)).until(() ->
                     count("SELECT count(*) FROM processed_events WHERE event_id = '" + goodId + "'") == 1);
@@ -174,6 +249,10 @@ class EventsIT extends IntegrationTestBase {
 
     private double counter(String name) {
         return metrics.find(name).counters().stream().mapToDouble(c -> c.count()).sum();
+    }
+
+    private double counter(String name, String type) {
+        return metrics.find(name).tag("type", type).counters().stream().mapToDouble(c -> c.count()).sum();
     }
 
     private KafkaConsumer<String, String> consumer(String group) {

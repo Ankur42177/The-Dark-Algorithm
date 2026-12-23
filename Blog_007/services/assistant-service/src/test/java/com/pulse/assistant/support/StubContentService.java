@@ -80,6 +80,8 @@ public final class StubContentService {
     private com.sun.net.httpserver.HttpHandler handler;
     public final AtomicInteger requests = new AtomicInteger();
     public final List<String> paths = new CopyOnWriteArrayList<>();
+    /** Phase 9: the W3C trace headers the assistant sent (proves trace propagation to content-service). */
+    public final List<String> traceparents = new CopyOnWriteArrayList<>();
 
     public StubContentService() throws IOException {
         this(POSTS, List.of(
@@ -96,6 +98,10 @@ public final class StubContentService {
             requests.incrementAndGet();
             String path = ex.getRequestURI().getPath();
             paths.add(ex.getRequestURI().toString());
+            String traceparent = ex.getRequestHeaders().getFirst("traceparent");
+            if (traceparent != null) {
+                traceparents.add(traceparent);
+            }
             Map<String, String> q = query(ex.getRequestURI().getRawQuery());
             Object body;
             int status = 200;

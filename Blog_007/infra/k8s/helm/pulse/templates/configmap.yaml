@@ -16,5 +16,9 @@ data:
   {{- range $key, $value := $svc.env }}
   {{ $key }}: {{ tpl (toString $value) $ | quote }}
   {{- end }}
+  {{- /* Spring services: MANAGEMENT_ADDRESS (always) + Phase 9 OTLP endpoint / sampling (off by default). */}}
+  {{- with include "pulse.springEnv" (dict "svc" $svc "root" $) }}
+  {{- . | trim | nindent 2 }}
+  {{- end }}
 {{- end }}
 {{- end }}

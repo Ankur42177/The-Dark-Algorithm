@@ -51,6 +51,7 @@ class NewsletterIT extends IntegrationTestBase {
     @Autowired JdbcClient jdbc;
     @Autowired JsonMapper json;
     @Autowired NewsletterService newsletter;
+    @Autowired io.micrometer.core.instrument.MeterRegistry metrics;
     @Autowired NewsletterTokens tokens;
     @Autowired JwtEncoder jwtEncoder;
     @Autowired AuthProperties authProps;
@@ -181,12 +182,15 @@ class NewsletterIT extends IntegrationTestBase {
         post("/api/v1/newsletter/subscribe", Map.of("email", email));
         confirm(email);
         String unsub = extract(UNSUB_LINK, mailer.sentTo(email).getLast().text());
+        double unsubscribesBefore = metrics.counter("pulse.newsletter.unsubscribes").count();
 
         HttpResponse<String> first = post("/api/v1/newsletter/unsubscribe", Map.of("token", unsub));
         assertThat(first.statusCode()).isEqualTo(200);
         assertThat(json.readTree(first.body()).get("status").asString()).isEqualTo("unsubscribed");
         assertThat(post("/api/v1/newsletter/unsubscribe", Map.of("token", unsub)).statusCode()).isEqualTo(200);
         assertThat(subscriber(email).get("status")).isEqualTo("UNSUBSCRIBED");
+        // Phase 9: the repeat click is idempotent AND not counted as a second unsubscribe
+        assertThat(metrics.counter("pulse.newsletter.unsubscribes").count()).isEqualTo(unsubscribesBefore + 1);
 
         assertThat(post("/api/v1/newsletter/unsubscribe", Map.of("token", "nope-nope-nope-nope-nope")).statusCode()).isEqualTo(404);
 

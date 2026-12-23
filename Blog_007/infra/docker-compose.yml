@@ -6,12 +6,17 @@
 #   core -> Postgres (+pgvector) and Redis          (Phase 0+)
 #   msg  -> Kafka (KRaft) + Kafka UI, RabbitMQ       (Phase 6/7)
 #   ai   -> Ollama                                    (added in Phase 8)
-#   obs  -> Prometheus, Grafana, Jaeger, OTel         (added in Phase 9)
+#   obs  -> Prometheus, Grafana, Tempo (traces)       (Phase 9, infra/observability/README.md)
 #   apps -> all Spring services + web as containers   (added later)
 #   mail -> Mailpit: fake SMTP server + web inbox     (newsletter / contact form)
 #
 # Run from the Blog_007 folder:
 #   docker compose -f infra/docker-compose.yml --env-file .env --profile core up -d
+#
+# PORTS: every published port is bound to 127.0.0.1 ("127.0.0.1:5432:5432") = reachable from THIS Mac only,
+# never from the Wi-Fi/LAN. A bare "5432:5432" would listen on 0.0.0.0 (every network interface).
+# Containers talk to each other over the compose network by service name (kafka:29092, rabbitmq:15692), which
+# does not use these host ports at all. Changing a binding needs the container RECREATED (`up -d` does that).
 # =====================================================================
 name: pulse
 
@@ -31,7 +36,7 @@ services:
       INGESTION_DB_PASSWORD: ${INGESTION_DB_PASSWORD:?set INGESTION_DB_PASSWORD in .env}
       ASSISTANT_DB_PASSWORD: ${ASSISTANT_DB_PASSWORD:?set ASSISTANT_DB_PASSWORD in .env}
     ports:
-      - "5432:5432"            # host:container -> reach it at localhost:5432 from your Mac
+      - "127.0.0.1:5432:5432"  # host-ip:host-port:container-port -> localhost:5432 from your Mac only
     volumes:
       - pg-data:/var/lib/postgresql   # named volume: data survives `docker compose down`
       - ./postgres/init:/docker-entrypoint-initdb.d:ro   # scripts run ONCE, on an empty volume
@@ -55,7 +60,7 @@ services:
       --maxmemory 256mb
       --maxmemory-policy allkeys-lfu
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -73,7 +78,7 @@ services:
     profiles: ["msg"]
     container_name: pulse-kafka
     ports:
-      - "9092:9092"                       # clients on your Mac use localhost:9092
+      - "127.0.0.1:9092:9092"             # clients on your Mac use localhost:9092 (= the advertised PLAINTEXT listener)
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -106,7 +111,7 @@ services:
     profiles: ["msg"]
     container_name: pulse-kafka-ui
     ports:
-      - "8085:8080"                       # http://localhost:8085 — browse topics, messages, consumer lag
+      - "127.0.0.1:8085:8080"             # http://localhost:8085 — browse topics, messages, consumer lag
     environment:
       KAFKA_CLUSTERS_0_NAME: pulse
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
@@ -122,8 +127,8 @@ services:
     profiles: ["msg"]
     container_name: pulse-rabbitmq
     ports:
-      - "5672:5672"                       # AMQP protocol (the services)
-      - "15672:15672"                     # management UI (you)
+      - "127.0.0.1:5672:5672"             # AMQP protocol (the services)
+      - "127.0.0.1:15672:15672"           # management UI (you) + management API (ingestion applies its DLQ policy here)
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-pulse}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
@@ -147,8 +152,8 @@ services:
     profiles: ["mail"]
     container_name: pulse-mailpit
     ports:
-      - "1025:1025"                       # SMTP (content-service sends here)
-      - "8025:8025"                       # web inbox (you): http://localhost:8025
+      - "127.0.0.1:1025:1025"             # SMTP (content-service sends here)
+      - "127.0.0.1:8025:8025"             # web inbox (you): http://localhost:8025
     environment:
       MP_MAX_MESSAGES: 500                # keep the newest 500 emails, delete older ones
       MP_SMTP_AUTH_ACCEPT_ANY: 1          # dev only: accept any SMTP login
@@ -160,8 +165,150 @@ services:
       retries: 6
     restart: unless-stopped
 
+  # ------------------------------------------------------------------ obs profile (Phase 9, ADR 0019)
+  # Metrics: Prometheus PULLS /actuator/prometheus from the services every 15 s (they run on your Mac,
+  # reached from containers as host.docker.internal). Traces: the services PUSH spans over OTLP to Tempo.
+  # Grafana shows both. Every port is bound to 127.0.0.1 = reachable from this Mac only.
+  #   docker compose -f infra/docker-compose.yml --env-file .env --profile obs up -d
+  # Walkthrough: infra/observability/README.md
+
+  prometheus:
+    # v3.13.x: a long-maintained Prometheus 3 line that still gets patch releases. Pinned, never "latest".
+    image: prom/prometheus:v3.13.7
+    profiles: ["obs"]
+    container_name: pulse-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d          # laptop-friendly: keep one week...
+      - --storage.tsdb.retention.size=1GB         # ...or 1 GB, whichever comes first
+      - --web.enable-remote-write-receiver        # Tempo's metrics-generator WRITES span metrics / service graph here
+      # No --web.enable-lifecycle on purpose: it would let any local process POST /-/quit or /-/reload without a
+      # password. To re-read prometheus.yml + rules: docker kill --signal=HUP pulse-prometheus (or restart it).
+      - --enable-feature=exemplar-storage         # keep exemplars = trace ids attached to latency buckets → "jump to trace"
+    ports:
+      - "127.0.0.1:9090:9090"            # http://localhost:9090 — targets, alerts, PromQL
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro   # prometheus.yml + alerts.yml + recording.yml
+      - prometheus-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Docker Desktop has this name already; this line makes Linux work too
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    restart: unless-stopped
+
+  tempo-init:
+    # One-shot helper: Tempo runs as uid 10001, a fresh named volume belongs to root → hand it over, then exit.
+    # The Tempo image is distroless (no shell, no chown), so this borrows the Redis alpine image already used by
+    # the core profile (busybox has chown) — nothing extra is downloaded.
+    image: redis:8.8.4-alpine
+    profiles: ["obs"]
+    user: root
+    entrypoint: ["chown", "-R", "10001:10001", "/var/tempo"]
+    volumes:
+      - tempo-data:/var/tempo
+    restart: "no"
+
+  tempo:
+    # Trace store. 2.10.x (still patched) is used on purpose instead of 3.x: same single-binary "monolithic"
+    # mode and config format the lessons explain; 3.x reworked the write path (ADR 0019 → "Why not").
+    image: grafana/tempo:2.10.11
+    profiles: ["obs"]
+    container_name: pulse-tempo
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    ports:
+      - "127.0.0.1:4317:4317"            # OTLP gRPC   (services → Tempo)
+      - "127.0.0.1:4318:4318"            # OTLP HTTP   (services → Tempo; what Spring Boot uses: /v1/traces)
+      - "127.0.0.1:3200:3200"            # Tempo API   (Grafana inside Docker; curl localhost:3200/ready for you)
+    volumes:
+      - ./observability/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    depends_on:
+      tempo-init:
+        condition: service_completed_successfully
+    # No Docker healthcheck: the Tempo image has no shell/wget to run one. Its health is the "tempo" target
+    # on http://localhost:9090/targets (Prometheus scrapes tempo:3200/metrics) and `curl localhost:3200/ready`.
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: ["obs"]
+    container_name: pulse-grafana
+    ports:
+      - "127.0.0.1:3300:3000"            # http://localhost:3300 (3000 = the website, 3001 is taken on this Mac)
+    environment:
+      # Anyone on THIS Mac can look at dashboards without logging in (Viewer), and use Explore
+      # (VIEWERS_CAN_EDIT = may run ad-hoc queries, but can't save dashboards; deprecated upstream but still honoured).
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_VIEWERS_CAN_EDIT: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Admin login (to edit/save dashboards): user "admin", password from GRAFANA_ADMIN_PASSWORD in .env.
+      # No default here on purpose. The entrypoint below handles both cases on EVERY start:
+      #   empty → login form AND basic auth disabled, so no password (not even a stored admin/admin) can be used;
+      #           anonymous viewing still works.
+      #   set   → the stored admin password is RESET to it before Grafana starts. Grafana itself only reads
+      #           GF_SECURITY_ADMIN_PASSWORD when it creates the database on the FIRST boot; without the reset, a first
+      #           boot with an empty value would keep admin/admin in the grafana-data volume forever.
+      #           --password-from-stdin keeps the password out of the process list. Tested: works on a fresh volume
+      #           too; if the CLI ever fails, Grafana still starts (the || branch) and the log says so.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "GRAFANA_ADMIN_PASSWORD is not set: admin login disabled, anonymous Viewer only"
+          export GF_AUTH_DISABLE_LOGIN_FORM=true GF_AUTH_BASIC_ENABLED=false
+          unset GF_SECURITY_ADMIN_PASSWORD
+        else
+          printf '%s' "$$GF_SECURITY_ADMIN_PASSWORD" \
+            | grafana cli --homepath "$$GF_PATHS_HOME" --config "$$GF_PATHS_CONFIG" \
+                admin reset-admin-password --password-from-stdin >/dev/null 2>&1 \
+            && echo "Grafana admin password synced from GRAFANA_ADMIN_PASSWORD" \
+            || echo "WARNING: Grafana admin password could not be reset from GRAFANA_ADMIN_PASSWORD"
+        fi
+        exec /run.sh
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro   # datasources + dashboard provider
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro       # the dashboard JSON files
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      tempo:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 384m
+    restart: unless-stopped
+
 volumes:
   pg-data:
   redis-data:
   kafka-data:
   rabbitmq-data:
+  prometheus-data:
+  tempo-data:
+  grafana-data:

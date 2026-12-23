@@ -50,13 +50,13 @@ class FeedFetchWorkerTest {
     }
 
     @Test
-    void whenTheRetryCannotBePublished_theJobIsNackedAndRequeued() throws Exception {
+    void whenTheRetryCannotBePublished_theJobIsRejectedAndRequeued() throws Exception {
         doThrow(new IllegalStateException("timeout")).when(ingest).process(any());
         doThrow(new AmqpException("broker gone")).when(jobs).retryLater(any());
 
         worker.onJob(message(1), channel);
 
-        verify(channel).basicNack(7L, false, true);
+        verify(channel).basicReject(7L, true);
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
     }
 
@@ -68,7 +68,7 @@ class FeedFetchWorkerTest {
         worker.onJob(message(1), channel);
 
         verify(deadLetters, never()).save(any(), anyString());   // published first, recorded second
-        verify(channel).basicNack(7L, false, true);
+        verify(channel).basicReject(7L, true);
     }
 
     private Message message(int attempt) {

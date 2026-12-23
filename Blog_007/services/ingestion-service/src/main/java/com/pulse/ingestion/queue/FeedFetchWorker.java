@@ -43,7 +43,16 @@ public class FeedFetchWorker {
         this.deadLetters = deadLetters;
         this.json = json;
         this.metrics = metrics;
+        // Phase 9: create every outcome's counter NOW, at 0. A counter that first appears with value 1 has no
+        // "before" sample, so Prometheus' increase()/rate() see no change and alerts on the first DLQ'd job after a
+        // restart would never fire.
+        for (String result : RESULTS) {
+            metrics.counter("pulse.ingestion.jobs", "result", result);
+        }
     }
+
+    /** Every value of {@code pulse.ingestion.jobs{result}}. */
+    static final java.util.List<String> RESULTS = java.util.List.of("ok", "retry", "dlq", "requeued", "poison");
 
     @RabbitListener(queues = RabbitTopology.FETCH_QUEUE, ackMode = "MANUAL")
     public void onJob(Message message, Channel channel) throws IOException {
@@ -53,7 +62,8 @@ public class FeedFetchWorker {
             job = json.readValue(message.getBody(), FetchFeedMessage.class);
         } catch (RuntimeException e) {
             log.warn("Unreadable job dropped: {}", e.getMessage());
-            channel.basicReject(tag, false);                              // poison: don't requeue
+            metrics.counter("pulse.ingestion.jobs", "result", "poison").increment();   // Phase 9: visible, not silent
+            channel.basicReject(tag, false);                              // poison: don't requeue (DeadLetterPolicy → DLQ)
             return;
         }
         try {
@@ -66,10 +76,13 @@ public class FeedFetchWorker {
                 // We could neither schedule a retry nor dead-letter the job (RabbitMQ publish or the database
                 // failed too). Before this fix the exception escaped: in MANUAL ack mode Spring then neither acks
                 // nor nacks, so the message sat "unacked", blocking one of the 10 prefetch slots until the channel
-                // closed (Phase 7 code review). NACK + requeue = "give it back, try again" — at-least-once.
+                // closed (Phase 7 code review). REJECT + requeue = "give it back, try again" — at-least-once.
+                // basicReject, not basicNack: since RabbitMQ 4.3 a nack-requeue no longer counts towards the quorum
+                // queue's delivery limit, so a job that keeps failing here would loop FOREVER. A reject counts: after
+                // 20 deliveries the queue dead-letters it (DeadLetterPolicy) into feed.fetch.dlq.
                 log.warn("Job {}: failure handling failed ({}); requeueing", job.messageId(), handlerFailure.getMessage());
                 metrics.counter("pulse.ingestion.jobs", "result", "requeued").increment();
-                channel.basicNack(tag, false, true);
+                channel.basicReject(tag, true);
                 return;
             }
         }

@@ -47,7 +47,10 @@ public class RabbitTopology {
         DirectExchange exchange = new DirectExchange(EXCHANGE, true, false);
         d.add(exchange);
 
-        // QUORUM queue: replicated with Raft across RabbitMQ nodes, survives a node loss (3-node cluster in k8s).
+        // QUORUM queue: replicated with Raft across RabbitMQ nodes, so it survives a node loss IF there are several
+        // nodes. Today there is ONE (docker compose, and the Helm chart deploys 1 RabbitMQ replica): no replication
+        // yet, but nothing to change in code when it grows to 3 nodes. (The retry queues below are CLASSIC queues:
+        // they only hold messages for a delay and are cheap to lose.)
         Queue fetch = QueueBuilder.durable(FETCH_QUEUE).quorum().build();
         d.add(fetch);
         d.add(BindingBuilder.bind(fetch).to(exchange).with(FETCH_KEY));

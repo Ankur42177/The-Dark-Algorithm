@@ -1,5 +1,6 @@
 package com.pulse.content.mail;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -26,8 +27,11 @@ public class MailConfig {
     @Bean
     Mailer mailer(ObjectProvider<JavaMailSender> smtp,
                   @Value("${spring.mail.host:}") String host,
-                  @Value("${pulse.mail.from:Pulse <newsletter@pulse.local>}") String from) {
+                  @Value("${pulse.mail.from:Pulse <newsletter@pulse.local>}") String from,
+                  MeterRegistry metrics) {
         JavaMailSender sender = host.isBlank() ? null : smtp.getIfAvailable();
-        return sender != null ? new SmtpMailer(sender, from) : new LoggingMailer();
+        Mailer transport = sender != null ? new SmtpMailer(sender, from) : new LoggingMailer();
+        // Phase 9: a DECORATOR adds metrics around whichever transport was chosen (same interface, extra behaviour).
+        return new MeteredMailer(transport, metrics, sender != null ? "smtp" : "log");
     }
 }

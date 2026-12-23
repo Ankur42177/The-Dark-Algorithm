@@ -1,5 +1,7 @@
 package com.pulse.content.mail;
 
+import io.micrometer.context.ContextExecutorService;
+import io.micrometer.context.ContextSnapshotFactory;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,9 +43,14 @@ public class MailDispatcher {
 
     public MailDispatcher(Mailer mailer, @Value("${pulse.mail.async:true}") boolean async) {
         this.mailer = mailer;
+        // Phase 9: ContextExecutorService.wrap → the request's trace context (current span, MDC traceId) is captured
+        // when the email is QUEUED and restored on the mail thread while it is sent. Without it the "mail-0" thread
+        // starts with empty ThreadLocals: the SMTP log lines lose their trace id and the send is not in the trace.
         this.executor = async
-                ? new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(500),
-                        Thread.ofPlatform().name("mail-", 0).daemon(true).factory(), new ThreadPoolExecutor.AbortPolicy())
+                ? ContextExecutorService.wrap(
+                        new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(500),
+                                Thread.ofPlatform().name("mail-", 0).daemon(true).factory(), new ThreadPoolExecutor.AbortPolicy()),
+                        ContextSnapshotFactory.builder().build())
                 : null;
     }
 

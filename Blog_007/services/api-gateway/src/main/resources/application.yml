@@ -8,6 +8,10 @@ server:
 spring:
   application:
     name: api-gateway
+  # Phase 9: WebFlux hops between threads, so ThreadLocal-based MDC (traceId/spanId in logs) would be lost.
+  # "auto" makes Reactor restore the observation context (and MDC) on every operator → trace ids in gateway logs.
+  reactor:
+    context-propagation: auto
   config:
     import: "optional:file:.env[.properties],optional:file:../../.env[.properties]"
   data:
@@ -42,12 +46,43 @@ pulse:
     rate-limit-multiplier: ${PULSE_RATE_LIMIT_MULTIPLIER:1}   # >1 only for load tests
 
 management:
+  # ---------------- Phase 9: observability (ADR 0019 · Learning_project → phase-09-observability) ----------------
+  # METRICS are PULLED: Prometheus scrapes /actuator/prometheus on the management port every 15 s.
+  metrics:
+    tags:
+      application: ${spring.application.name}   # every metric gets application="<service>" → filter dashboards by service
+    distribution:
+      # Histogram BUCKETS for request latency: Prometheus can then compute ANY percentile (p50/p95/p99) across ALL
+      # replicas with histogram_quantile(). Precomputed per-pod percentiles can't be averaged/combined correctly.
+      percentiles-histogram:
+        http.server.requests: true
+      # Extra bucket edges exactly at our targets (PLAN §4.3: p95 < 150 ms) → "% of requests under 150 ms" is exact.
+      slo:
+        http.server.requests: 50ms,150ms,500ms,1s
+  otlp:
+    metrics:
+      export:
+        enabled: false             # the OTel starter would ALSO push metrics over OTLP every minute: we pull instead
+  # TRACES: every request gets a trace id (sampling 1.0 = keep all: fine for a blog, lower it at scale).
+  # Spans are EXPORTED to Tempo only when the OTLP endpoint is set (planned: "./start-pulse.sh --obs" will do it):
+  #   env var:    MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT=http://localhost:4318/v1/traces
+  #   or in .env: management.opentelemetry.tracing.export.otlp.endpoint=http://localhost:4318/v1/traces
+  # Without it, trace/span ids still appear in every log line and travel in HTTP/Kafka/AMQP headers.
+  tracing:
+    sampling:
+      probability: ${PULSE_TRACE_SAMPLING:1.0}
   server:
     port: 9080                     # internal only, never routed
+    # Phase 9 security review: the management port listens on LOOPBACK only by default, so nothing outside this
+    # machine can read metrics (or the routing table). Prometheus in Docker Desktop still reaches it through
+    # host.docker.internal (Docker Desktop forwards that to the Mac's 127.0.0.1 — verified). In Kubernetes the kubelet
+    # probes and Prometheus come from OTHER hosts → the Helm chart sets MANAGEMENT_ADDRESS=0.0.0.0 (plus a
+    # NetworkPolicy). Same in all four services.
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
   endpoints:
     web:
       exposure:
-        include: health,info,gateway,metrics
+        include: health,prometheus   # least privilege; the "dev" profile below adds info, metrics, gateway
   endpoint:
     health:
       probes:
@@ -56,7 +91,24 @@ management:
       access: read-only            # GET /actuator/gateway/routes lists the routing table
 
 logging:
+  # Phase 9: "[service,traceId,spanId]" in every log line → copy a trace id from a log into Grafana → Tempo.
+  pattern:
+    correlation: "[${spring.application.name:},%X{traceId:-},%X{spanId:-}] "
+  include-application-name: false   # the correlation block above already names the service
   level:
     root: INFO
     pulse.gateway.access: INFO
     com.pulse: DEBUG
+
+---
+# "dev" profile (SPRING_PROFILES_ACTIVE=dev): the extra, read-only actuator endpoints used in the lessons —
+# /actuator/metrics/<name>, /actuator/info and /actuator/gateway/routes (the live routing table).
+spring:
+  config:
+    activate:
+      on-profile: dev
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,gateway

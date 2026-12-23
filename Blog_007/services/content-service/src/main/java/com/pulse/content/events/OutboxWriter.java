@@ -5,10 +5,13 @@ import com.pulse.content.post.Tag;
 import com.pulse.events.EventEnvelope;
 import com.pulse.events.EventTypes;
 import com.pulse.events.PostEventData;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
@@ -27,10 +30,14 @@ public class OutboxWriter {
 
     private final JdbcClient jdbc;
     private final JsonMapper json;
+    private final OutboxTracing tracing;
+    private final MeterRegistry metrics;
 
-    public OutboxWriter(JdbcClient jdbc, JsonMapper json) {
+    public OutboxWriter(JdbcClient jdbc, JsonMapper json, OutboxTracing tracing, MeterRegistry metrics) {
         this.jdbc = jdbc;
         this.json = json;
+        this.tracing = tracing;
+        this.metrics = metrics;
     }
 
     /** Record a post event (published / updated / unpublished) for the post's current state. */
@@ -51,14 +58,31 @@ public class OutboxWriter {
 
     private UUID append(String topic, UUID aggregateId, EventEnvelope<?> event) {
         jdbc.sql("""
-                        INSERT INTO outbox (id, aggregate_id, topic, event_type, payload)
-                        VALUES (:id, :agg, :topic, :type, CAST(:payload AS jsonb))""")
+                        INSERT INTO outbox (id, aggregate_id, topic, event_type, payload, trace_parent)
+                        VALUES (:id, :agg, :topic, :type, CAST(:payload AS jsonb), :trace)""")
                 .param("id", event.id())
                 .param("agg", aggregateId)
                 .param("topic", topic)
                 .param("type", event.type())
                 .param("payload", json.writeValueAsString(event))
+                .param("trace", tracing.currentTraceparent())      // Phase 9: the relay resumes this trace
                 .update();
+        countAfterCommit(event.type());
         return event.id();
+    }
+
+    /**
+     * Phase 9 business metric {@code pulse.posts.events{type=content.post.published|updated|unpublished}} — "posts
+     * published per hour" on the pipelines dashboard. Counted only AFTER COMMIT: if the transaction rolls back, the
+     * post was never published and the counter must not say otherwise. (MANDATORY propagation guarantees there is a
+     * transaction to hook into.)
+     */
+    private void countAfterCommit(String type) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                metrics.counter("pulse.posts.events", "type", type).increment();
+            }
+        });
     }
 }

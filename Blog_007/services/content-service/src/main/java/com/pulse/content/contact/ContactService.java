@@ -7,6 +7,7 @@ import com.pulse.content.contact.ContactDtos.ContactRequest;
 import com.pulse.content.mail.MailDispatcher;
 import com.pulse.content.mail.OutgoingEmail;
 import com.pulse.content.newsletter.NewsletterTokens;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,11 +41,14 @@ public class ContactService {
     private final MailDispatcher mail;
     private final String notifyAddress;
     private final byte[] ipHashKey;
+    private final MeterRegistry metrics;
 
+    /** Phase 9 metric: {@code pulse.contact.messages{result=stored|honeypot}}. */
     public ContactService(JdbcClient jdbc, MailDispatcher mail,
                           @Value("${pulse.contact.notify:}") String notifyAddress,
-                          @Value("${pulse.contact.ip-hash-secret:}") String ipHashSecret, Environment env) {
+                          @Value("${pulse.contact.ip-hash-secret:}") String ipHashSecret, Environment env, MeterRegistry metrics) {
         this.jdbc = jdbc;
+        this.metrics = metrics;
         this.mail = mail;
         this.notifyAddress = notifyAddress == null || notifyAddress.isBlank() ? null : notifyAddress.trim();
         if (ipHashSecret == null || ipHashSecret.isBlank()) {
@@ -65,6 +69,7 @@ public class ContactService {
     public void receive(ContactRequest req, String clientIp) {
         if (req.website() != null && !req.website().isBlank()) {
             log.debug("Contact honeypot filled: ignoring request");
+            metrics.counter("pulse.contact.messages", "result", "honeypot").increment();
             return;
         }
         String name = req.name().trim();
@@ -76,6 +81,7 @@ public class ContactService {
                 .param("name", name).param("email", email).param("message", message).param("ip", hashIp(clientIp))
                 .query(UUID.class).single();
         log.info("Contact message {} received", id);
+        metrics.counter("pulse.contact.messages", "result", "stored").increment();
         if (notifyAddress != null) {
             // The message is safely stored; the notification goes out in the background, and a failed one must
             // not turn into an error (or a slow response) for the visitor.

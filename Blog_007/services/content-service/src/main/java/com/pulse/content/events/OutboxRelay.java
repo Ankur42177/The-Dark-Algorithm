@@ -35,18 +35,20 @@ public class OutboxRelay {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
 
-    record Row(UUID id, UUID aggregateId, String topic, String payload) {
+    record Row(UUID id, UUID aggregateId, String topic, String payload, String traceParent) {
     }
 
     private volatile long lastWarn = 0;
     private final JdbcClient jdbc;
     private final KafkaTemplate<String, String> kafka;
     private final MeterRegistry metrics;
+    private final OutboxTracing tracing;
 
-    public OutboxRelay(JdbcClient jdbc, KafkaTemplate<String, String> kafka, MeterRegistry metrics) {
+    public OutboxRelay(JdbcClient jdbc, KafkaTemplate<String, String> kafka, MeterRegistry metrics, OutboxTracing tracing) {
         this.jdbc = jdbc;
         this.kafka = kafka;
         this.metrics = metrics;
+        this.tracing = tracing;
     }
 
     /** Every 250 ms: small delay between "publish" and "event on Kafka", cheap when there's nothing to do. */
@@ -54,22 +56,23 @@ public class OutboxRelay {
     @Transactional
     public int relay() {
         List<Row> rows = jdbc.sql("""
-                        SELECT id, aggregate_id, topic, payload::text AS payload
+                        SELECT id, aggregate_id, topic, payload::text AS payload, trace_parent
                           FROM outbox
                          WHERE published_at IS NULL
                          ORDER BY created_at
                          LIMIT 100
                            FOR UPDATE SKIP LOCKED""")
                 .query((rs, n) -> new Row(rs.getObject("id", UUID.class), rs.getObject("aggregate_id", UUID.class),
-                        rs.getString("topic"), rs.getString("payload")))
+                        rs.getString("topic"), rs.getString("payload"), rs.getString("trace_parent")))
                 .list();
         if (rows.isEmpty()) {
             return 0;
         }
         List<CompletableFuture<SendResult<String, String>>> sends = new ArrayList<>();
         for (Row r : rows) {
-            // key = aggregate (post) id → same partition → per-post ordering preserved
-            sends.add(kafka.send(r.topic(), r.aggregateId().toString(), r.payload()));
+            // key = aggregate (post) id → same partition → per-post ordering preserved.
+            // Phase 9: send INSIDE the trace that wrote the row → the Kafka header continues the "Publish" trace.
+            sends.add(tracing.resume(r.traceParent(), "outbox relay", () -> kafka.send(r.topic(), r.aggregateId().toString(), r.payload())));
         }
         try {
             CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get(10, TimeUnit.SECONDS);

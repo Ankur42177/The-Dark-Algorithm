@@ -1,7 +1,10 @@
 package com.pulse.assistant.embed;
 
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Profile;
@@ -32,16 +35,29 @@ public class EmbedderScheduler {
 
     private final EmbedderService embedder;
     private final boolean onStartup;
+    private final ObservationRegistry observations;
 
-    public EmbedderScheduler(EmbedderService embedder, @Value("${pulse.embedder.reconcile-on-startup:true}") boolean onStartup) {
+    public EmbedderScheduler(EmbedderService embedder, @Value("${pulse.embedder.reconcile-on-startup:true}") boolean onStartup,
+                             ObjectProvider<ObservationRegistry> observations) {
         this.embedder = embedder;
         this.onStartup = onStartup;
+        this.observations = observations.getIfAvailable(() -> ObservationRegistry.NOOP);
     }
 
+    /**
+     * Phase 9: the startup run happens on a plain virtual thread, outside any request or scheduled task. Without an
+     * observation of its own, each of its ~70 HTTP calls to content-service was a separate root "http get" trace in
+     * Tempo. Wrapped in ONE observation ("embedder reconcile"), they are the children of ONE trace — and the run gets
+     * a timer metric too. (The periodic run below is already inside Spring's "task …" observation.)
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void reconcileAtStartup() {
         if (onStartup) {
-            Thread.ofVirtual().name("reconcile-startup").start(this::run);
+            Thread.ofVirtual().name("reconcile-startup").start(() -> Observation
+                    .createNotStarted("pulse.embedder.reconcile", observations)
+                    .contextualName("embedder reconcile")
+                    .lowCardinalityKeyValue("trigger", "startup")
+                    .observe(this::run));
         }
     }
 

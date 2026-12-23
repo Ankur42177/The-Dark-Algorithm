@@ -1,5 +1,7 @@
 package com.pulse.content;
 
+import com.pulse.content.observability.CapturedSpans;
+
 import com.pulse.content.mail.TestMailConfig;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
@@ -29,7 +31,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
                 // the dev seed + rows the tests rely on (tests own their data: see db/testdata/R__test_fixtures.sql)
                 "spring.flyway.locations=classpath:db/migration,classpath:db/seed,classpath:db/testdata"}) // jobs: run manually in tests
 @ActiveProfiles("dev")
-@Import(TestMailConfig.class)   // emails are captured in memory, never sent or logged
+@Import({TestMailConfig.class, CapturedSpans.Config.class})   // emails + spans are captured in memory, never sent
 public abstract class IntegrationTestBase {
 
     @ServiceConnection

@@ -1,0 +1,19 @@
+# =====================================================================
+# Dashboard provider: Grafana loads every *.json under /etc/grafana/dashboards (mounted from
+# infra/observability/grafana/dashboards) into the "Pulse" folder and re-reads the folder every 30 s.
+# allowUiUpdates: you may tweak a dashboard in the UI (as admin), but the FILE is the source of truth:
+# to keep a change, export the JSON (Share → Export) over the file in git.
+# =====================================================================
+apiVersion: 1
+
+providers:
+  - name: pulse
+    orgId: 1
+    folder: Pulse
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

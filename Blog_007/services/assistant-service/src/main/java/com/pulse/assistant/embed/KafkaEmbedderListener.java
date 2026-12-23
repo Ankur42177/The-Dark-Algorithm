@@ -1,14 +1,20 @@
 package com.pulse.assistant.embed;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import org.apache.kafka.common.TopicPartition;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.ConsumerAwareRecordRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.stereotype.Component;
 import org.springframework.util.backoff.ExponentialBackOff;
+
+import java.util.List;
 
 /**
  * The EMBEDDER ROLE: only active with the "embedder" Spring profile, so the api pods never consume.
@@ -34,21 +40,51 @@ public class KafkaEmbedderListener {
     @KafkaListener(topics = {"content.post.events", "ingestion.article.events"}, groupId = "assistant-embedder",
             autoStartup = "${pulse.embedder.kafka-enabled:true}", properties = "auto.offset.reset=latest")
     public void onEvent(String payload) {
-        handler.handle(payload);       // an exception → retried with backoff, then sent to <topic>.DLT
+        handler.handle(payload);       // an exception → retried with backoff, then sent to the topic's .DLT
     }
 
     @Configuration
     @Profile("embedder")
     static class ErrorHandling {
+        static final String DLT_SUFFIX = ".DLT";              // same suffix as content-service (EventTypes.DLT_SUFFIX)
+        static final List<String> TOPICS = List.of("content.post.events", "ingestion.article.events");
+
         /**
-         * Retries: 1 s, 2 s, 4 s (embedding model briefly down?), then the poison message goes to the
-         * Dead Letter Topic "<topic>.DLT" so it can't block the partition forever.
+         * Where a poison record goes: the Dead Letter Topic {@code <topic>.DLT}, partition -1 = "let Kafka choose".
+         * The default resolver keeps the SOURCE partition number, but content-service creates both DLTs with ONE
+         * partition: a poison record from partition 2 would be sent to partition 2 of the DLT, which doesn't exist →
+         * the DLT send fails, the record is retried forever and blocks its partition. Same resolver as content-service.
+         */
+        static DeadLetterPublishingRecoverer deadLetterRecoverer(KafkaOperations<Object, Object> template) {
+            return new DeadLetterPublishingRecoverer(template,
+                    (record, ex) -> new TopicPartition(record.topic() + DLT_SUFFIX, -1));
+        }
+
+        /**
+         * Retries: 1 s, 2 s, 4 s (embedding model briefly down?), then the poison record goes to the DLT so it can't
+         * block the partition forever.
+         *
+         * <p>Phase 9: every dead letter is counted, {@code pulse.kafka.dead.letters{topic}} → alert
+         * "PulseKafkaDeadLetters". Both topics' counters exist from startup at 0 (the FIRST dead letter after a
+         * restart must be an "increase"). Counted AFTER the DLT publish succeeded (accept(...) throws if it failed,
+         * the record is then retried, not lost). Consumer-aware (3 arguments) so the DLT publisher can still write
+         * the kafka_dlt-original-consumer-group header.
          */
         @Bean
-        DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<Object, Object> template) {
+        DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<Object, Object> template, MeterRegistry metrics) {
             ExponentialBackOff backOff = new ExponentialBackOff(1000, 2.0);
             backOff.setMaxAttempts(3);
-            return new DefaultErrorHandler(new DeadLetterPublishingRecoverer(template), backOff);
+            return new DefaultErrorHandler(countingRecoverer(deadLetterRecoverer(template), metrics), backOff);
+        }
+
+        static ConsumerAwareRecordRecoverer countingRecoverer(DeadLetterPublishingRecoverer dlt, MeterRegistry metrics) {
+            for (String topic : TOPICS) {
+                metrics.counter("pulse.kafka.dead.letters", "topic", topic);
+            }
+            return (record, consumer, ex) -> {
+                dlt.accept(record, consumer, ex);
+                metrics.counter("pulse.kafka.dead.letters", "topic", record.topic()).increment();
+            };
         }
     }
 }

@@ -1,0 +1,104 @@
+# =====================================================================
+# Recording rules — PRECOMPUTED queries (Phase 9, ADR 0019).
+# A recording rule runs a PromQL expression every evaluation_interval and stores the result as a NEW series
+# named level:metric:operation (Prometheus naming convention). Alerts and dashboards then read one cheap
+# series instead of re-aggregating thousands of raw samples on every refresh.
+#
+# What counts as a "request" for the SLOs: everything except actuator (scrapes/probes) and Harvey's SSE
+# chat stream (a stream lasts seconds BY DESIGN; its user-facing latency is pulse_harvey_ttft_seconds).
+#
+# The GATEWAY is special (checked on a real scrape of :9080): Spring Cloud Gateway tags every ROUTED request
+# uri="UNKNOWN" (it has no controller route template), so the chat stream can't be told apart from a normal call
+# on http_server_requests. Therefore:
+#   - availability (5xx ratio) includes the gateway: a status code is a status code, stream or not;
+#   - the LATENCY SLIs below exclude application="api-gateway" (every request it forwards is also measured,
+#     with its route template, by the service behind it);
+#   - the gateway's own latency view is per ROUTE from its client metric (http_client_requests_seconds with
+#     spring_cloud_gateway_route_id), the "assistant" route (= the SSE stream) left out.
+# =====================================================================
+groups:
+
+  - name: pulse-http-sli
+    interval: 30s
+    rules:
+      # ---------- traffic ----------
+      - record: pulse:http_requests:rate5m
+        expr: sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+
+      # ---------- availability SLI: share of requests answered with 5xx ----------
+      # "(errors or total*0)": if a service had NO 5xx at all, the 5xx series doesn't exist and a plain division
+      # would return NOTHING; "or ... * 0" turns that into an explicit 0.
+      - record: pulse:http_error_ratio:rate5m
+        expr: |
+          (
+            sum by (application) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[5m]))
+            or sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) * 0
+          )
+          / sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+      - record: pulse:http_error_ratio:rate30m
+        expr: |
+          (
+            sum by (application) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[30m]))
+            or sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[30m])) * 0
+          )
+          / sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[30m]))
+      - record: pulse:http_error_ratio:rate1h
+        expr: |
+          (
+            sum by (application) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[1h]))
+            or sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1h])) * 0
+          )
+          / sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1h]))
+      - record: pulse:http_error_ratio:rate6h
+        expr: |
+          (
+            sum by (application) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[6h]))
+            or sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[6h])) * 0
+          )
+          / sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[6h]))
+
+      # ---------- latency SLI: share of requests SLOWER than 150 ms (PLAN §4.3 / §16.6) ----------
+      # Exact because management.metrics.distribution.slo puts a bucket edge at 150 ms (le="0.15").
+      # Gateway excluded (uri="UNKNOWN" hides the SSE stream there, see the header).
+      - record: pulse:http_slow_ratio:rate5m
+        expr: |
+          1 - (
+            sum by (application) (rate(http_server_requests_seconds_bucket{le="0.15", application!="api-gateway", uri!~"/actuator.*|/api/v1/assistant/chat"}[5m]))
+            / sum by (application) (rate(http_server_requests_seconds_count{application!="api-gateway", uri!~"/actuator.*|/api/v1/assistant/chat"}[5m]))
+          )
+      - record: pulse:http_slow_ratio:rate1h
+        expr: |
+          1 - (
+            sum by (application) (rate(http_server_requests_seconds_bucket{le="0.15", application!="api-gateway", uri!~"/actuator.*|/api/v1/assistant/chat"}[1h]))
+            / sum by (application) (rate(http_server_requests_seconds_count{application!="api-gateway", uri!~"/actuator.*|/api/v1/assistant/chat"}[1h]))
+          )
+
+      # ---------- latency percentiles from histogram buckets (any percentile, across all instances) ----------
+      - record: pulse:http_latency_seconds:p95_5m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (application, le) (rate(http_server_requests_seconds_bucket{application!="api-gateway", uri!~"/actuator.*|/api/v1/assistant/chat"}[5m])))
+
+  - name: pulse-gateway
+    interval: 30s
+    rules:
+      # Average time the gateway waits for the service behind each route (count/sum only: the gateway publishes no
+      # buckets for client calls, so no percentile here). Route "assistant" = Harvey's SSE stream → excluded.
+      # Tags as scraped: spring_cloud_gateway_route_id, http_status_code, http_method, error (not uri/status).
+      - record: pulse:gateway_upstream_latency_seconds:avg5m
+        expr: |
+          sum by (application, spring_cloud_gateway_route_id) (rate(http_client_requests_seconds_sum{application="api-gateway", spring_cloud_gateway_route_id!="assistant"}[5m]))
+          / sum by (application, spring_cloud_gateway_route_id) (rate(http_client_requests_seconds_count{application="api-gateway", spring_cloud_gateway_route_id!="assistant"}[5m]))
+      - record: pulse:gateway_upstream_requests:rate5m
+        expr: |
+          sum by (application, spring_cloud_gateway_route_id) (rate(http_client_requests_seconds_count{application="api-gateway"}[5m]))
+
+  - name: pulse-jvm
+    interval: 30s
+    rules:
+      # Heap used / heap max. With G1 (the JDK default) only the Old Gen pool reports a max (= -Xmx); Eden and
+      # Survivor report -1, hence the "> 0" filter on the denominator. Works for Serial/Parallel GC too.
+      - record: pulse:jvm_heap_used:ratio
+        expr: |
+          sum by (application, instance) (jvm_memory_used_bytes{area="heap"})
+          / sum by (application, instance) (jvm_memory_max_bytes{area="heap"} > 0)

@@ -105,9 +105,10 @@ public class NewsletterRepository {
      * → UNSUBSCRIBED. Also deletes the confirm token, so an old confirm link can't silently re-subscribe them, and
      * clears {@code confirm_sent_at}: otherwise "subscribe → confirm → unsubscribe → subscribe again" within the
      * 10-minute cooldown answered 202 but sent nothing and left the row UNSUBSCRIBED (bug found in the Phase 7 review).
-     * Returns the subscriber's status AFTER the call, or empty if the token is unknown.
+     * Returns empty if the token is unknown; otherwise whether THIS call changed the row (false = they had already
+     * unsubscribed: the idempotent repeat click).
      */
-    public Optional<String> unsubscribe(String unsubscribeTokenHash) {
+    public Optional<Boolean> unsubscribe(String unsubscribeTokenHash) {
         int changed = jdbc.sql("""
                         UPDATE newsletter_subscribers
                            SET status = 'UNSUBSCRIBED', unsubscribed_at = now(),
@@ -116,10 +117,10 @@ public class NewsletterRepository {
                          WHERE unsubscribe_token_hash = :h AND status <> 'UNSUBSCRIBED'""")
                 .param("h", unsubscribeTokenHash).update();
         if (changed > 0) {
-            return Optional.of("UNSUBSCRIBED");
+            return Optional.of(true);
         }
         return jdbc.sql("SELECT status FROM newsletter_subscribers WHERE unsubscribe_token_hash = :h")
-                .param("h", unsubscribeTokenHash).query(String.class).optional();
+                .param("h", unsubscribeTokenHash).query(String.class).optional().map(status -> false);
     }
 
     // ------------------------------------------------------------------ deliveries

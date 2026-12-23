@@ -1,0 +1,55 @@
+# =====================================================================
+# Tempo — the TRACE store (Phase 9, ADR 0019). Single binary ("monolithic mode"), local disk, laptop-sized.
+# The services PUSH finished spans here over OTLP; Grafana reads them back by trace id or TraceQL.
+# =====================================================================
+stream_over_http_enabled: true     # Grafana streams TraceQL search results as they are found
+
+server:
+  http_listen_port: 3200           # Tempo's own API (Grafana's datasource URL, /ready, /metrics)
+  log_level: warn
+
+# RECEIVE: the OpenTelemetry protocol on its two standard ports.
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318   # Spring Boot exports here: http://localhost:4318/v1/traces
+
+ingester:
+  max_block_duration: 5m           # cut a block at least every 5 min → traces become searchable from disk quickly
+
+compactor:
+  compaction:
+    block_retention: 72h           # keep traces 3 days (a laptop, not an audit log)
+
+# Turn spans INTO metrics and write them to Prometheus (remote write):
+#   span-metrics   → traces_spanmetrics_calls_total / traces_spanmetrics_latency_bucket per service+span
+#   service-graphs → traces_service_graph_request_total{client,server} → Grafana's "Service graph" view
+#   local-blocks   → needed for TraceQL metrics queries ({...} | rate()) in Grafana Explore
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+  traces_storage:
+    path: /var/tempo/generator/traces
+
+storage:
+  trace:
+    backend: local                 # files on the tempo-data volume (S3/GCS in production)
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics, local-blocks]

@@ -36,8 +36,44 @@ networkPolicy:
 testImage: busybox:1.37.0
 
 # ---------------------------------------------------------------------
+# Phase 9 observability (ADR 0019). EVERYTHING here is OFF by default. Only workloads with a managementPort (the
+# Spring services) are affected. (Always on, not optional: MANAGEMENT_ADDRESS=0.0.0.0 and the pulse/application pod
+# label on Spring pods, see templates/_helpers.tpl → pulse.springEnv; probes need the first one.)
+# ---------------------------------------------------------------------
+observability:
+  # prometheus.io/scrape|port|path annotations on the pods: understood by a plain Prometheus "kubernetes-pods"
+  # scrape job and by many agents (Grafana Alloy, Datadog, OTel Collector). kube-prometheus-stack ignores them.
+  scrapeAnnotations: false
+  # A PodMonitor (Prometheus Operator CRD, monitoring.coreos.com/v1) = "scrape every Pulse pod's management port".
+  # PodMonitor rather than ServiceMonitor: ingestion-worker and assistant-embedder have NO Service, but still
+  # have metrics. Needs the CRDs installed (kube-prometheus-stack), otherwise the install fails.
+  podMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s           # must be <= interval (the template fails the render otherwise)
+    labels: {}                   # e.g. { release: kube-prometheus-stack } — must match the operator's podMonitorSelector
+  # Spans: OTLP/HTTP endpoint the services export to, e.g. http://tempo.monitoring:4318/v1/traces.
+  # Empty = no exporter (trace ids still in logs and propagated in headers).
+  otlpEndpoint: ""
+  traceSampling: ""              # e.g. "0.1" → PULSE_TRACE_SAMPLING (share of new traces kept); empty = app default
+
+# ---------------------------------------------------------------------
 # One entry per workload. Every key below is read by the generic templates.
-# Same image can appear twice with different roles (ingestion scheduler/worker, assistant api/embedder).
+# Same image can appear twice with different roles (ingestion scheduler/worker, assistant api/embedder);
+# applicationName = its spring.application.name (default: the entry name), used for the pulse/application pod label.
+#
+# DATABASE CONNECTION BUDGET (Postgres refuses connection N+1 with "too many clients already"):
+#   sum over DB-using workloads of  maxReplicas × Hikari maximum-pool-size  (+1 surge pod each during a rollout)
+#   must stay below infra.postgres.maxConnections (minus ~3 reserved for the superuser, Flyway, psql).
+#   application.yml says pool 10; in Kubernetes SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE lowers it per workload:
+#     content-service     10 × 5 = 50     (HPA max 10)
+#     ingestion-scheduler  2 × 3 =  6     (fixed 2 replicas, ShedLock leader does the work)
+#     ingestion-worker    10 × 4 = 40     (KEDA max 10; pool 4 = listener max-concurrency 4)
+#     assistant-api        6 × 4 = 24     (HPA max 6)
+#     assistant-embedder   3 × 3 =  9     (KEDA max 3)
+#     total 129, +19 during rollouts (maxSurge 1) = 148  <  maxConnections 200
+#   Raise a maxReplicas or a pool → redo this sum. Beyond a few hundred connections, put PgBouncer (transaction
+#   pooling) between the pods and Postgres instead of raising max_connections (each connection is a process).
 # ---------------------------------------------------------------------
 services:
 
@@ -52,6 +88,7 @@ services:
       CONTENT_DB_USER: content
       REDIS_HOST: pulse-redis
       PULSE_CORS_ORIGINS: https://pulse.example.com
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "5"   # × HPA maxReplicas 10 = 50 connections (budget above)
     # PULSE_NEWSLETTER_SECRET / PULSE_IP_HASH_SECRET: HMAC keys every replica must SHARE (content-service refuses to
     # start without them outside the dev profile: per-pod random keys would break unsubscribe links).
     secretEnv: [CONTENT_DB_PASSWORD, PULSE_JWT_PRIVATE_KEY, PULSE_JWT_PUBLIC_KEY, ADMIN_PASSWORD_HASH, PULSE_NEWSLETTER_SECRET, PULSE_IP_HASH_SECRET]
@@ -107,8 +144,9 @@ services:
     image: { repository: pulse/ingestion-service, tag: "0.1.0" }
     port: 8082
     managementPort: 9082
+    applicationName: ingestion-service
     replicas: 2
-    env: { SPRING_PROFILES_ACTIVE: scheduler, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, RABBITMQ_HOST: pulse-rabbitmq, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092" }
+    env: { SPRING_PROFILES_ACTIVE: scheduler, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, RABBITMQ_HOST: pulse-rabbitmq, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092", SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "3" }
     secretEnv: [INGESTION_DB_PASSWORD, RABBITMQ_PASSWORD]
     probes: *springProbes
     readOnlyRootFilesystem: true
@@ -122,7 +160,8 @@ services:
     image: { repository: pulse/ingestion-service, tag: "0.1.0" }
     port: 8082
     managementPort: 9082
-    env: { SPRING_PROFILES_ACTIVE: worker, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, RABBITMQ_HOST: pulse-rabbitmq, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092" }
+    applicationName: ingestion-service
+    env: { SPRING_PROFILES_ACTIVE: worker, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, RABBITMQ_HOST: pulse-rabbitmq, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092", SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "4" }
     secretEnv: [INGESTION_DB_PASSWORD, RABBITMQ_PASSWORD]
     probes: *springProbes
     readOnlyRootFilesystem: true
@@ -154,7 +193,8 @@ services:
     image: { repository: pulse/assistant-service, tag: "0.1.0" }
     port: 8083
     managementPort: 9083
-    env: { SPRING_PROFILES_ACTIVE: api, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092" }
+    applicationName: assistant-service
+    env: { SPRING_PROFILES_ACTIVE: api, DB_HOST: pulse-postgres, REDIS_HOST: pulse-redis, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092", SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "4" }
     secretEnv: [ASSISTANT_DB_PASSWORD]
     probes: *springProbes
     readOnlyRootFilesystem: true
@@ -171,7 +211,8 @@ services:
     image: { repository: pulse/assistant-service, tag: "0.1.0" }
     port: 8083
     managementPort: 9083
-    env: { SPRING_PROFILES_ACTIVE: embedder, DB_HOST: pulse-postgres, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092" }
+    applicationName: assistant-service
+    env: { SPRING_PROFILES_ACTIVE: embedder, DB_HOST: pulse-postgres, KAFKA_BOOTSTRAP_SERVERS: "pulse-kafka:9092", SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "3" }
     secretEnv: [ASSISTANT_DB_PASSWORD]
     probes: *springProbes
     readOnlyRootFilesystem: true
@@ -183,13 +224,25 @@ services:
       keda:
         enabled: true
         minReplicaCount: 1
-        maxReplicaCount: 6         # never more than the topic's partition count (extra consumers sit idle)
+        # = the partition count of the topics (pulse.kafka.partitions, default 3, set by content/ingestion-service
+        # when they CREATE the topics; infra.kafka.partitions only applies to auto-created topics, which are off).
+        # A consumer group never has more active members than partitions: replica 4+ would sit idle.
+        # To go wider: set PULSE_KAFKA_PARTITIONS on the topic creators BEFORE first start, or grow existing topics
+        # with kafka-topics.sh --alter --partitions N (partitions can only grow; key→partition mapping changes).
+        maxReplicaCount: 3
+        # The embedder group consumes BOTH topics; KEDA scales on the busiest trigger (max of the two).
         triggers:
           - type: kafka
             metadata:
               bootstrapServers: "pulse-kafka:9092"
               consumerGroup: assistant-embedder
               topic: content.post.events
+              lagThreshold: "50"
+          - type: kafka
+            metadata:
+              bootstrapServers: "pulse-kafka:9092"
+              consumerGroup: assistant-embedder
+              topic: ingestion.article.events     # the busier one: every fetched article lands here
               lagThreshold: "50"
 
   web:                             # Phase 2 — Next.js standalone server
@@ -221,6 +274,9 @@ infra:
   postgres:
     enabled: true
     image: pgvector/pgvector:0.8.7-pg18
+    # Postgres' default is 100. 200 covers the connection budget above (148 at full scale-out + headroom).
+    # Every connection is an OS process (~5-10 MB under load): raise memory with it, or add PgBouncer instead.
+    maxConnections: 200
     storage: 2Gi
     storageClassName: ""          # "" = the cluster's default StorageClass
     resources:

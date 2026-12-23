@@ -108,6 +108,49 @@ class AssistantIT {
         CONTENT.paths.clear();
     }
 
+    // ------------------------------------------------------------------ Phase 9: metrics + tracing
+
+    @Value("${local.management.port}") int managementPort;
+
+    /**
+     * One chat, then two observability promises:
+     * (1) Prometheus can scrape Harvey's business metrics from the MANAGEMENT port;
+     * (2) the trace started by the caller (our own traceparent header) survives the hop onto the chat executor's
+     *     virtual thread and travels on to content-service — same trace id, new span id.
+     */
+    @Test
+    void harveyMetricsAreScrapableAndTheCallersTraceReachesContentService() throws Exception {
+        model.script = p -> !hasToolResults(p)
+                ? List.of(toolCall("getLatestPosts", "{\"section\":\"TECH\"}"))
+                : List.of(text("Fresh posts are up in Code & Cortex."));
+        CONTENT.traceparents.clear();
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+        HttpResponse<String> r = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/api/v1/assistant/chat"))
+                .header("Content-Type", "application/json").header("Accept", "text/event-stream")
+                .header("traceparent", "00-" + traceId + "-00f067aa0ba902b7-01")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"sessionId\":\"s-metrics-1\",\"message\":\"What's new in tech?\"}"))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(r.body()).contains("event:done");
+
+        assertThat(CONTENT.traceparents).isNotEmpty()
+                .allSatisfy(tp -> assertThat(tp).matches("00-" + traceId + "-[0-9a-f]{16}-0[13]")
+                        .doesNotContain("00f067aa0ba902b7"));                    // a NEW span id: the client span
+
+        // The SSE request's own http.server.requests timer stops when the async request completes, which can be a
+        // moment AFTER the client has read the last byte → poll the scrape briefly instead of racing it.
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() -> assertThat(
+                HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(),
+                HttpResponse.BodyHandlers.ofString()).body())
+                .containsPattern("pulse_harvey_answers_total\\{application=\"assistant-service\",mode=\"llm\",reason=\"none\"}")
+                .containsPattern("pulse_harvey_ttft_seconds_bucket\\{.*mode=\"llm\"")
+                .containsPattern("pulse_harvey_tool_calls_total\\{.*tool=\"getLatestPosts\"")
+                .contains("http_server_requests_seconds_bucket")                // latency histogram for p95/p99
+                .contains("jvm_memory_used_bytes"));
+    }
+
     // ------------------------------------------------------------------ the agent loop over SSE
 
     @Test

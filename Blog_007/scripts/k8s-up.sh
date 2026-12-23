@@ -21,7 +21,7 @@ KEDA_CHART=2.21.1
 CHART=infra/k8s/helm/pulse
 
 for tool in docker kind kubectl helm; do command -v $tool >/dev/null || { echo "missing $tool (brew install $tool)"; exit 1; }; done
-[ -f .env ] || { echo ".env missing: cp .env.example .env && ./scripts/gen-jwt-keys.sh && ./scripts/hash-password.sh"; exit 1; }
+[ -f .env ] || { echo ".env missing: ./scripts/create-env.sh && ./scripts/gen-jwt-keys.sh && ./scripts/hash-password.sh"; exit 1; }
 
 echo "==> 1/7 cluster"
 kind get clusters 2>/dev/null | grep -qx "$CLUSTER" || kind create cluster --config infra/k8s/kind/cluster.yaml

@@ -105,11 +105,11 @@ cd The-Dark-Algorithm/Blog_007
 ### 3.1 Create your `.env` (secrets live only here — it is git-ignored)
 
 ```bash
-cp .env.example .env
+./scripts/create-env.sh
 ```
 
-Open `.env` and replace every `change-me-…` value with your own random string (for example the output of
-`openssl rand -hex 16`, one per value). These become the database, RabbitMQ and webhook passwords.
+This writes `.env` (database, RabbitMQ and webhook passwords) and `web/.env.local` with random values. It never overwrites
+files that already exist.
 
 ### 3.2 Generate the JWT signing keys
 
@@ -126,16 +126,12 @@ Re-running it rotates the keys and logs everyone out.
 ./scripts/hash-password.sh       # asks for a password (min 12 characters), stores only its BCrypt hash
 ```
 
-The admin user is `ankur` (display name "Ankur Kumar"; change via `ADMIN_USERNAME` / `ADMIN_DISPLAY_NAME`).
+The admin user is `admin` (`ADMIN_USERNAME` in `.env`; display name "Ankur Kumar"; change it with `ADMIN_DISPLAY_NAME`).
 
 ### 3.4 Website environment
 
-```bash
-cp web/.env.example web/.env.local
-```
-
-Set `REVALIDATE_SECRET` in `web/.env.local` to **the same value** as `REVALIDATE_SECRET` in `.env`:
-content-service uses it to tell the website to refresh pages after a post is published.
+`create-env.sh` already created `web/.env.local`. Its `REVALIDATE_SECRET` must equal the one in `.env`: content-service uses it to
+tell the website to refresh pages after a post is published.
 `PULSE_API_URL` / `NEXT_PUBLIC_API_URL` point at the gateway (`http://localhost:8080`); if you are not
 running the gateway, use content-service directly: `http://localhost:8081`.
 
@@ -244,7 +240,7 @@ npm run start        # production server on http://localhost:3000
 | What | Where |
 |---|---|
 | Website | http://localhost:3000 (`/tech`, `/football`, `/ai`, article pages) |
-| Admin login and editor | http://localhost:3000/admin/login — user `ankur`, the password from step 3.3 |
+| Admin login and editor | http://localhost:3000/admin/login — user `admin`, the password from step 3.3 |
 | Public API (through the gateway) | `curl -s 'localhost:8080/api/v1/posts?limit=3' \| jq` |
 | Search | `curl -s 'localhost:8081/api/v1/search?q=kafka' \| jq` |
 | Trending | `curl -s localhost:8081/api/v1/trending \| jq` |
@@ -352,7 +348,7 @@ Modules marked "in progress" appear in `main` as soon as their tests pass.
 ```text
 Blog_007/
 ├── pom.xml, mvnw, .mvn/          Maven multi-module build (pinned versions)
-├── .env.example                  template for your git-ignored .env
+├── scripts/create-env.sh         creates your git-ignored .env and web/.env.local
 ├── docs/adr/                     architecture decision records
 ├── libs/events/                  shared Kafka event contracts
 ├── services/

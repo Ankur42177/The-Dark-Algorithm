@@ -80,13 +80,9 @@ Expect: `README.md  docs  infra  libs  load-tests  mvnw  pom.xml  scripts  servi
 
 ### 3.1 Create it
 ```bash
-$ cp .env.example .env
-$ for v in POSTGRES_SUPERUSER_PASSWORD CONTENT_DB_PASSWORD INGESTION_DB_PASSWORD ASSISTANT_DB_PASSWORD RABBITMQ_PASSWORD REVALIDATE_SECRET; do
-    sed -i '' "s|^$v=.*|$v=$(openssl rand -hex 16)|" .env; done
-$ chmod 600 .env
-$ grep -c change-me .env
+$ ./scripts/create-env.sh
 ```
-Expect: `0` (no placeholder passwords left).
+Expect: `Created .env with random passwords` and `Created web/.env.local`. Running it again changes nothing.
 
 ### 3.2 JWT signing keys
 ```bash
@@ -100,13 +96,11 @@ $ ./scripts/hash-password.sh
 ```
 Type a password of at least 12 characters (nothing is shown while typing).
 Expect: `Saved ADMIN_PASSWORD_HASH to .env`. The first run takes a minute (it downloads dependencies).
-Your admin login is **`ankur`** + this password.
+Your admin login is **`admin`** + this password (change the name with `ADMIN_USERNAME` in `.env`).
 
 ### 3.4 Website settings
+Step 3.1 already created `web/.env.local`:
 ```bash
-$ cp web/.env.example web/.env.local
-$ S=$(grep '^REVALIDATE_SECRET=' .env | cut -d= -f2)
-$ sed -i '' "s|^REVALIDATE_SECRET=.*|REVALIDATE_SECRET=$S|" web/.env.local
 $ cat web/.env.local
 ```
 Expect `PULSE_API_URL` and `NEXT_PUBLIC_API_URL` = `http://localhost:8080` (the gateway) and a
@@ -187,17 +181,17 @@ $ npm run build
 $ npm run start
 ```
 `npm run build` fetches posts through the gateway to pre-render pages, so steps 6 and 7 must be running.
-Expect a route table listing `/`, `/tech`, `/football`, `/ai` and several `/posts/...` paths, then
+Expect a route table listing `/`, `/tech`, `/football` and several `/posts/...` paths, then
 `Ready … http://localhost:3000`.
 
-Open **http://localhost:3000**. You should see the home page with Tech, Football and AI sections.
+Open **http://localhost:3000**. You should see the home page with the Tech and Football sections.
 
 ---
 
 ## Step 9 — Use it
 
 ### 9.1 Admin: write and publish a post
-1. Open http://localhost:3000/admin/login and sign in as `ankur` with your password from step 3.3.
+1. Open http://localhost:3000/admin/login and sign in as `admin` with your password from step 3.3.
 2. Click **New post**, give it a title, pick a section, write some Markdown (the right side previews it).
 3. Click **Save**, then **Publish**.
 4. Open the section page (for example http://localhost:3000/tech). The post is there within about a
@@ -263,10 +257,13 @@ Expect a summary with `http_req_duration … p(95)=…ms` and a green check on t
 
 ---
 
-## Coming next (not on `main` yet)
+## The other services
 
-These phases are being built on the `wip/phases-5-10` branch and will get their own steps here when merged:
-- **ingestion-service** (RabbitMQ feed crawler, "Around the web" on the site)
-- **assistant-service** ("Ask Pulse" chatbot with a local LLM via Ollama)
-- **Kubernetes** (kind + Helm + autoscaling: `scripts/k8s-up.sh`)
-- **Observability** (Prometheus, Grafana, tracing) and **CI/CD**
+Everything above works without these. Start them from `Blog_007/` after step 5, each in its own terminal:
+
+| Service | Command | What it adds |
+|---|---|---|
+| ingestion-service | `cd services/ingestion-service && java -jar target/ingestion-service-0.1.0-SNAPSHOT.jar` | "Around the web" feeds |
+| assistant-service | `cd services/assistant-service && java -jar target/assistant-service-0.1.0-SNAPSHOT.jar --spring.profiles.active=api,embedder` | Harvey, the chatbot. For full answers run [Ollama](https://ollama.com) with `qwen3:4b-instruct` and `nomic-embed-text`; without it he shows search results |
+| Monitoring | add `--profile obs` to the step 4 command | Prometheus, Grafana (http://localhost:3300) and tracing: [infra/observability](../infra/observability/README.md) |
+| Kubernetes | `./scripts/k8s-up.sh` | The same system on a local cluster: [infra/k8s](../infra/k8s/README.md) |

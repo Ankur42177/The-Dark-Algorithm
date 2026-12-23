@@ -52,11 +52,13 @@ flowchart LR
 
 ## Run locally
 
+**Just want to open it? See [HOW_TO_OPEN.md](HOW_TO_OPEN.md): every link, and how to start and stop.**
+
 Everything lives in [`Blog_007/`](Blog_007/README.md). **Step-by-step guide with expected output for every command: [Blog_007/docs/LOCAL_SETUP.md](Blog_007/docs/LOCAL_SETUP.md).** Quick version:
 
 ```bash
 cd Blog_007
-cp .env.example .env && ./scripts/gen-jwt-keys.sh && ./scripts/hash-password.sh
+./scripts/create-env.sh && ./scripts/gen-jwt-keys.sh && ./scripts/hash-password.sh
 docker compose -f infra/docker-compose.yml --env-file .env --profile core up -d
 ./mvnw -pl services/content-service spring-boot:run -Dspring-boot.run.profiles=dev
 cd web && npm install && npm run build && npm run start      # http://localhost:3000

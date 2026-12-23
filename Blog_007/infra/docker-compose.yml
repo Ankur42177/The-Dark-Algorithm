@@ -25,7 +25,7 @@ services:
   postgres:
     # Official Postgres 18 with the pgvector extension pre-installed (needed in Phase 8).
     # We pin an EXACT tag so everybody gets the same database version.
-    image: pgvector/pgvector:0.8.7-pg18
+    image: pgvector/pgvector:1.0.0-pg18
     profiles: ["core"]
     container_name: pulse-postgres
     environment:
@@ -48,7 +48,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:8.8.4-alpine
+    image: redis:8.12.2-alpine
     profiles: ["core"]
     container_name: pulse-redis
     # --appendonly yes : write every change to a log on disk (AOF) so a restart keeps data
@@ -123,7 +123,7 @@ services:
 
   rabbitmq:
     # The management image includes the web UI at http://localhost:15672
-    image: rabbitmq:4.3.8-management
+    image: rabbitmq:4.4.2-management
     profiles: ["msg"]
     container_name: pulse-rabbitmq
     ports:
@@ -148,7 +148,7 @@ services:
     # To use it: start this profile, then set SPRING_MAIL_HOST=localhost (and SPRING_MAIL_PORT=1025) in .env
     # and restart content-service.
     #   docker compose -f infra/docker-compose.yml --env-file .env --profile mail up -d
-    image: axllent/mailpit:v1.33.1          # pinned: never "latest" (reproducible builds)
+    image: axllent/mailpit:v1.35.1          # pinned: never "latest" (reproducible builds)
     profiles: ["mail"]
     container_name: pulse-mailpit
     ports:
@@ -174,7 +174,7 @@ services:
 
   prometheus:
     # v3.13.x: a long-maintained Prometheus 3 line that still gets patch releases. Pinned, never "latest".
-    image: prom/prometheus:v3.13.7
+    image: prom/prometheus:v3.17.0
     profiles: ["obs"]
     container_name: pulse-prometheus
     command:
@@ -208,7 +208,7 @@ services:
     # One-shot helper: Tempo runs as uid 10001, a fresh named volume belongs to root → hand it over, then exit.
     # The Tempo image is distroless (no shell, no chown), so this borrows the Redis alpine image already used by
     # the core profile (busybox has chown) — nothing extra is downloaded.
-    image: redis:8.8.4-alpine
+    image: redis:8.12.2-alpine
     profiles: ["obs"]
     user: root
     entrypoint: ["chown", "-R", "10001:10001", "/var/tempo"]
@@ -219,7 +219,7 @@ services:
   tempo:
     # Trace store. 2.10.x (still patched) is used on purpose instead of 3.x: same single-binary "monolithic"
     # mode and config format the lessons explain; 3.x reworked the write path (ADR 0019 → "Why not").
-    image: grafana/tempo:2.10.11
+    image: grafana/tempo:3.1.2
     profiles: ["obs"]
     container_name: pulse-tempo
     command: ["-config.file=/etc/tempo/tempo.yml"]

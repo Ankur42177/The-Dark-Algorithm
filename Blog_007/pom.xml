@@ -76,6 +76,11 @@
         <spring-ai.version>2.0.3</spring-ai.version>          <!-- used from Phase 8 -->
         <flexmark.version>0.64.8</flexmark.version>            <!-- Markdown -> HTML (Phase 4) -->
         <owasp-sanitizer.version>20261110.1</owasp-sanitizer.version> <!-- HTML sanitizer (Phase 4) -->
+
+        <!-- Security override of a version Spring Boot DOES manage: Boot 4.1.3 ships Tomcat 11.0.27, affected by
+             CVE-2026-118028 (GHSA-hjgg-fgrg-v37h, CRITICAL, fixed in 11.0.29); CI's Trivy gate blocked the images.
+             Remove this line once the Spring Boot BOM itself ships >= 11.0.29. -->
+        <tomcat.version>11.0.30</tomcat.version>
     </properties>
 
     <!--

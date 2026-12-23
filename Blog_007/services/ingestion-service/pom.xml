@@ -19,9 +19,9 @@
     <description>Feed ingestion with RabbitMQ work queues. Designed and developed by Ankur Kumar · © 2026 Ravenclaw_007 LLC</description>
 
     <properties>
-        <rome.version>2.1.0</rome.version>
-        <shedlock.version>7.11.0</shedlock.version>
-        <wiremock.version>3.13.2</wiremock.version>
+        <rome.version>2.1.2</rome.version>
+        <shedlock.version>7.12.0</shedlock.version>
+        <wiremock.version>3.13.3</wiremock.version>
     </properties>
 
     <dependencies>

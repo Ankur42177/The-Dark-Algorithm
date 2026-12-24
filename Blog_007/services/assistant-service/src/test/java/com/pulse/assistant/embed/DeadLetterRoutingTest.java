@@ -25,9 +25,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Regression test: a poison record from partition 2 of content.post.events must go to content.post.events.DLT
- * WITHOUT a fixed partition (the DLTs have ONE partition; "DLT partition 2" doesn't exist and the send would fail
- * forever, blocking the embedder's partition).
+ * Pins our own resolver: a poison record from partition 2 of content.post.events goes to content.post.events.DLT
+ * WITHOUT a fixed partition (the DLTs have ONE partition). It calls the recoverer without a consumer, which skips Spring
+ * Kafka's own check for missing partitions; in production that check would also have let Kafka choose.
  */
 class DeadLetterRoutingTest {
 

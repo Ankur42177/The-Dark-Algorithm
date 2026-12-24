@@ -25,9 +25,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Pins our own resolver: a poison record from partition 2 of content.post.events goes to content.post.events.DLT
- * WITHOUT a fixed partition (the DLTs have ONE partition). It calls the recoverer without a consumer, which skips Spring
- * Kafka's own check for missing partitions; in production that check would also have let Kafka choose.
+ * A poison record must go to {@code <topic>.DLT}, the name Pulse creates, and not to Spring Kafka's default
+ * {@code <topic>-dlt}, which doesn't exist here: the publish would fail and the record would block its partition.
+ * No fixed partition either: the DLTs have one, so Kafka chooses.
  */
 class DeadLetterRoutingTest {
 

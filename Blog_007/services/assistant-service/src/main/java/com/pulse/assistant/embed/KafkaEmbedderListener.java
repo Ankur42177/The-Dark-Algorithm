@@ -51,10 +51,10 @@ public class KafkaEmbedderListener {
 
         /**
          * Where a poison record goes: the Dead Letter Topic {@code <topic>.DLT}, partition -1 = "let Kafka choose".
-         * content-service creates both DLTs with ONE partition, while the default resolver keeps the SOURCE partition
-         * number. That alone would not break anything: since 2.7 Spring Kafka checks whether the partition exists and, if
-         * not, logs a warning and lets Kafka choose. Saying -1 states the intent, skips that lookup and its warning, and
-         * doesn't depend on the lookup working. Same resolver as content-service.
+         * The topic NAME is why this resolver is needed: Spring Kafka's default is {@code <topic>-dlt} (since 3.3), but Pulse
+         * creates {@code <topic>.DLT} and the broker doesn't create topics by itself. With the default, publishing the
+         * dead letter fails, the record is retried again and again, and its partition is stuck. The partition number alone
+         * would be harmless: if it doesn't exist, Spring Kafka lets Kafka choose (since 2.7). Same as content-service.
          */
         static DeadLetterPublishingRecoverer deadLetterRecoverer(KafkaOperations<Object, Object> template) {
             return new DeadLetterPublishingRecoverer(template,
